@@ -52,8 +52,9 @@ var DecStats [3]int
 
 type collapse struct {
 	u, v   int32
-	vu, vv uint32 // vertex versions when computed
-	err    float64
+	vu, vv uint32  // vertex versions when computed
+	err    float64 // priority (noise-floor adjusted)
+	raw    float64 // true quadric error
 	pos    Vec3
 }
 
@@ -125,7 +126,13 @@ func (h *cheap) init() {
 // count is <= target AND/OR the next collapse would exceed maxErr (an absolute
 // distance). Pass maxErr <= 0 to ignore it, target <= 0 to only use maxErr.
 // It preserves manifoldness and rejects collapses that flip faces.
-func Decimate(m *Mesh, target int, maxErr float64) {
+func Decimate(m *Mesh, target int, maxErr float64) { DecimateFloor(m, target, maxErr, 0) }
+
+// DecimateFloor is Decimate with a noise floor: geometric deviations below
+// noiseFloor (an absolute distance, e.g. the source's own noise level) cost
+// nothing, so noisy-but-flat regions are simplified first and the budget
+// goes to real detail.
+func DecimateFloor(m *Mesh, target int, maxErr, noiseFloor float64) {
 	nv := len(m.Pos)
 	pos := append([]Vec3(nil), m.Pos...)
 	tris := append([][3]int32(nil), m.Tris...)
@@ -207,6 +214,11 @@ func Decimate(m *Mesh, target int, maxErr float64) {
 		if best.err < 0 {
 			best.err = 0
 		}
+		best.raw = best.err
+		if noiseFloor > 0 {
+			wsum := q[0] + q[4] + q[7]
+			best.err = math.Max(0, best.raw-noiseFloor*noiseFloor*wsum) + 1e-4*best.raw
+		}
 		return best
 	}
 
@@ -265,7 +277,7 @@ func Decimate(m *Mesh, target int, maxErr float64) {
 				q := Q[u]
 				q.add(Q[v])
 				wsum := q[0] + q[4] + q[7] // total plane weight
-				if wsum > 0 && c.err/wsum > maxErr*maxErr {
+				if wsum > 0 && c.raw/wsum > maxErr*maxErr {
 					// smallest remaining error already above tolerance
 					break
 				}

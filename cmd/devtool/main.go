@@ -26,6 +26,7 @@ func main() {
 	truthPath := flag.String("truth", "", "ground-truth OBJ for error measurement")
 	flag.StringVar(&depthOnly, "depthonly", "", "comma list of labels that get depth")
 	flag.BoolVar(&useDepth, "depth", false, "use the depth network")
+	nosimp := flag.Bool("nosimplify", false, "return the source surface")
 	round := flag.Float64("round", 0.7, "roundness 0..1")
 	detail := flag.Float64("detail", 0.5, "surface detail 0..1")
 	cpuprof := flag.String("cpuprofile", "", "write CPU profile")
@@ -52,7 +53,7 @@ func main() {
 	}
 	os.WriteFile(filepath.Join(*out, "detect.png"), core.EncodePNG(ov), 0o644)
 	if *spec != "" {
-		opt := core.BuildOptions{MaxTriangles: *maxTris, Organic: *organic, Roundness: *round, Detail: *detail}
+		opt := core.BuildOptions{MaxTriangles: *maxTris, Organic: *organic, Roundness: *round, Detail: *detail, NoSimplify: *nosimp}
 		m := runBuild(img, alpha, views, *spec, opt, filepath.Join(*out, fmt.Sprintf("model_%d", *maxTris)))
 		if *truthPath != "" {
 			truth, err := loadOBJ(*truthPath)
@@ -60,6 +61,7 @@ func main() {
 				panic(err)
 			}
 			best := [2]float64{1e9, 0}
+			var bestTruth *core.Mesh
 			for rot := 0; rot < 4; rot++ { // orientation of the OBJ export is not known
 				for _, mir := range []float64{1, -1} {
 					tm := &core.Mesh{Tris: truth.Tris}
@@ -75,10 +77,13 @@ func main() {
 					mean, mx := surfaceError(m, tm)
 					if mean < best[0] {
 						best = [2]float64{mean, mx}
+						bestTruth = tm
 					}
 				}
 			}
 			fmt.Printf("  error vs truth: mean %.2f%%  max %.2f%% (of size)\n", best[0], best[1])
+			share, rms, fa := flatStats(m, bestTruth)
+			fmt.Printf("  flat surfaces (%.0f%% of true area): %.1f%% of triangles, lumpiness %.1f deg RMS\n", fa, share, rms)
 		}
 		fbx := core.ExportFBX(m, core.ExportOptions{Name: "Model", SizeMeters: 1.7, CenterOnBase: true})
 		os.WriteFile(filepath.Join(*out, fmt.Sprintf("model_%d.fbx", *maxTris)), fbx, 0o644)

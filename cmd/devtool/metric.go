@@ -89,6 +89,12 @@ func newTriGrid(pos []core.Vec3, tris [][3]int32, cs float64) *triGrid {
 }
 
 func (g *triGrid) dist(p core.Vec3) float64 {
+	d, _ := g.nearest(p)
+	return d
+}
+
+func (g *triGrid) nearest(p core.Vec3) (float64, int32) {
+	bestT := int32(-1)
 	cx, cy, cz := int(math.Floor(p[0]/g.cs)), int(math.Floor(p[1]/g.cs)), int(math.Floor(p[2]/g.cs))
 	best := math.Inf(1)
 	for r := 0; r < 40; r++ {
@@ -103,6 +109,7 @@ func (g *triGrid) dist(p core.Vec3) float64 {
 						d := pointTri(p, g.pos[t[0]], g.pos[t[1]], g.pos[t[2]])
 						if d < best {
 							best = d
+							bestT = ti
 						}
 					}
 				}
@@ -112,7 +119,7 @@ func (g *triGrid) dist(p core.Vec3) float64 {
 			break
 		}
 	}
-	return best
+	return best, bestT
 }
 
 func maxAbs(a, b, c int) int {
@@ -219,3 +226,109 @@ func surfaceError(m, truth *core.Mesh) (float64, float64) {
 	}
 	return 100 * sum / float64(n), 100 * mx
 }
+
+// flatStats measures how the output spends triangles on surfaces that are
+// planar in the ground truth: share of triangles there (and the ideal share
+// = their area fraction is irrelevant: a plane needs ~2 triangles), and the
+// RMS angle (degrees) between output faces and the true plane ("lumpiness").
+func flatStats(m, truth *core.Mesh) (share float64, rmsDeg float64, flatArea float64) {
+	pt := normalise(truth)
+	pm := normalise(m)
+	// planar regions of the truth: flood fill over shared edges with normals within 3 degrees
+	nt := len(truth.Tris)
+	normal := make([]core.Vec3, nt)
+	area := make([]float64, nt)
+	for i, t := range truth.Tris {
+		n := pt[t[1]].Sub(pt[t[0]]).Cross(pt[t[2]].Sub(pt[t[0]]))
+		area[i] = n.Len() / 2
+		normal[i] = n.Norm()
+	}
+	edgeTris := map[[2]int32][]int32{}
+	for i, t := range truth.Tris {
+		for k := 0; k < 3; k++ {
+			a, b := t[k], t[(k+1)%3]
+			if a > b {
+				a, b = b, a
+			}
+			edgeTris[[2]int32{a, b}] = append(edgeTris[[2]int32{a, b}], int32(i))
+		}
+	}
+	// weld duplicate positions so regions connect across split vertices
+	region := make([]int32, nt)
+	for i := range region {
+		region[i] = -1
+	}
+	var regArea []float64
+	for i := 0; i < nt; i++ {
+		if region[i] >= 0 {
+			continue
+		}
+		id := int32(len(regArea))
+		regArea = append(regArea, 0)
+		stack := []int32{int32(i)}
+		region[i] = id
+		for len(stack) > 0 {
+			x := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			regArea[id] += area[x]
+			t := truth.Tris[x]
+			for k := 0; k < 3; k++ {
+				a, b := t[k], t[(k+1)%3]
+				if a > b {
+					a, b = b, a
+				}
+				for _, y := range edgeTris[[2]int32{a, b}] {
+					if region[y] < 0 && normal[y].Dot(normal[i]) > math.Cos(3*math.Pi/180) {
+						region[y] = id
+						stack = append(stack, y)
+					}
+				}
+			}
+		}
+	}
+	total := 0.0
+	for _, a := range area {
+		total += a
+	}
+	isFlat := make([]bool, len(regArea))
+	for r, a := range regArea {
+		if a > flatMinFrac*total {
+			isFlat[r] = true
+			flatArea += a
+		}
+	}
+	g := newTriGrid(pt, truth.Tris, 0.02)
+	var cnt, sq, wsum float64
+	for i, t := range m.Tris {
+		c := pm[t[0]].Add(pm[t[1]]).Add(pm[t[2]]).Scale(1.0 / 3)
+		d, ti := g.nearest(c)
+		if ti < 0 || d > 0.01 || !isFlat[region[ti]] {
+			continue
+		}
+		cnt++
+		nn := pm[t[1]].Sub(pm[t[0]]).Cross(pm[t[2]].Sub(pm[t[0]]))
+		ar := nn.Len()
+		if ar == 0 {
+			continue
+		}
+		cosA := math.Abs(nn.Scale(1 / ar).Dot(normal[ti]))
+		ang := math.Acos(math.Min(1, cosA)) * 180 / math.Pi
+		sq += ar * ang * ang // area-weighted: what is visible
+		wsum += ar
+		_ = i
+	}
+	if wsum > 0 {
+		rmsDeg = math.Sqrt(sq / wsum)
+	}
+	return 100 * cnt / float64(len(m.Tris)), rmsDeg, 100 * flatArea / total
+}
+
+// flatMinFrac: planar regions at least this fraction of the surface count
+// as "large flat faces" (set FLATMIN to change).
+var flatMinFrac = func() float64 {
+	if v := os.Getenv("FLATMIN"); v != "" {
+		f, _ := strconv.ParseFloat(v, 64)
+		return f
+	}
+	return 0.01
+}()

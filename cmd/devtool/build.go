@@ -103,8 +103,20 @@ func renderViews(m *core.Mesh) *imageNRGBA {
 						zb[y*S+x] = z
 						col := [3]float64{200, 200, 200}
 						i := (y*S*4 + vi*S + x) * 4
+						edge := 1.0
+						if wire {
+							// pixel distance to the nearest triangle edge
+							la := cc.Sub(b).Len()
+							lb := a.Sub(cc).Len()
+							lc := b.Sub(a).Len()
+							ar := math.Abs(area)
+							dmin := math.Min(w0*ar/math.Max(la, 1e-9), math.Min(w1*ar/math.Max(lb, 1e-9), w2*ar/math.Max(lc, 1e-9)))
+							if dmin < 0.6 {
+								edge = 0.45
+							}
+						}
 						for k := 0; k < 3; k++ {
-							out.Pix[i+k] = uint8(math.Min(255, col[k]*shade*1.2))
+							out.Pix[i+k] = uint8(math.Min(255, col[k]*shade*1.2*edge))
 						}
 						out.Pix[i+3] = 255
 					}
@@ -116,6 +128,7 @@ func renderViews(m *core.Mesh) *imageNRGBA {
 }
 
 var useDepth bool
+var wire = os.Getenv("WIRE") != ""
 var depthOnly string
 
 // cachedDepth runs the depth network on the silhouette crop (cached on disk).

@@ -218,6 +218,16 @@ func (fb *fieldBuilder) carveDepth(g *Grid, v *preparedView, n [3]int, coord fun
 		}
 	}
 	a, b, ok := robustLine(xs, ys)
+	fitRMS := 0.0
+	if ok {
+		var res []float64
+		for k := range xs {
+			res = append(res, math.Abs(ys[k]-(a*xs[k]+b)))
+		}
+		sort.Float64s(res)
+		// robust sigma from the median absolute residual
+		fitRMS = 1.4826 * res[len(res)/2]
+	}
 	// confidence: how much of the silhouette-profile variation the depth
 	// map explains (R^2 over all calibration samples)
 	conf := 0.0
@@ -253,7 +263,10 @@ func (fb *fieldBuilder) carveDepth(g *Grid, v *preparedView, n [3]int, coord fun
 	if a*(hi-lo) > 2.5*fb.E[d] {
 		a = 2.5 * fb.E[d] / (hi - lo) // guard against a runaway scale
 	}
-	const deadZone = 0.01       // fraction of the model size
+	// dead zone: relief smaller than the depth map's own noise (from the
+	// calibration residuals) is not trusted, so flat faces stay flat
+	deadZone := math.Max(0.01, 2.5*fitRMS)
+	wall := float32(2.5 * h)
 	C := make([]float64, nu*nv) // carve depth per column
 	guard := newRayGuard(g, fb.groups, -1)
 	strength := fb.opt.Detail * conf
@@ -315,11 +328,17 @@ func (fb *fieldBuilder) carveDepth(g *Grid, v *preparedView, n [3]int, coord fun
 				c = math.Min(c, 0.35*thick)
 			}
 			// fade in from the silhouette edge, where depth is least reliable
-			C[i] = c * clampf(-sdPix/edgePx, 0, 1) * facing
+			// keep a minimum wall next to the silhouette edge (the object's
+			// side faces) and fade in smoothly beyond it, so recesses never
+			// break through and no ridge forms where carving starts
+			lateral := -sdPix * v.scale // model units inside the outline
+			C[i] = c * clampf((lateral-float64(wall))/(1.5*float64(wall)), 0, 1) * facing
 		}
 	}
 	// smooth the carve map so neighbouring columns agree (no stair steps)
-	C = gaussBlur(C, nv, nu, 1.0)
+	C = gaussBlur(C, nv, nu, 1.6)
+	// drop small isolated carve islands: genuine recesses are coherent regions
+	removeCarveSpecks(C, nu, nv, h, 30)
 	for ku := 0; ku < nu; ku++ {
 		for kv := 0; kv < nv; kv++ {
 			i := ku*nv + kv
@@ -406,4 +425,31 @@ func (rg *rayGuard) remove(ijk [3]int) bool {
 		rg.each(ijk, func(arr []int32, r int) { arr[r]-- })
 	}
 	return ok
+}
+
+// removeCarveSpecks zeroes connected regions of meaningful carving smaller
+// than minCells grid columns (speckle from depth-map noise).
+func removeCarveSpecks(C []float64, nu, nv int, h float64, minCells int) {
+	mask := make([]bool, len(C))
+	for i, c := range C {
+		mask[i] = c > 0.5*h
+	}
+	labels, comps := Components(mask, nv, nu)
+	for i, l := range labels {
+		if l > 0 && comps[l-1].Area < minCells {
+			C[i] = 0
+		}
+	}
+}
+
+// nearSilhouette reports whether a voxel lies within wall (laterally, i.e.
+// across the carving direction d) of the carving view's silhouette edge,
+// where the side walls of the object are.
+func (fb *fieldBuilder) nearSilhouette(ijk [3]int, n [3]int, wall float32, d int) bool {
+	for _, gr := range fb.groups {
+		if gr.depth == d && gr.sdf[ijk[gr.a]*n[gr.b]+ijk[gr.b]] > -wall {
+			return true
+		}
+	}
+	return false
 }

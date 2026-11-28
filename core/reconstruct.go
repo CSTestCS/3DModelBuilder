@@ -78,7 +78,9 @@ type BuildOptions struct {
 	BlockoutTolerance float64
 	// SourceResolution overrides the voxel resolution of the detailed source surface.
 	SourceResolution int
-	Progress         func(stage string, frac float64)
+	// NoSimplify returns the detailed source surface (diagnostics).
+	NoSimplify bool
+	Progress   func(stage string, frac float64)
 }
 
 type preparedView struct {
@@ -278,7 +280,8 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 		if v.scale == 0 {
 			v.scale = ref.scale
 		}
-		v.sdf = SignedDistance(v.sil.Mask, v.sil.W, v.sil.H)
+		// sub-pixel smoothing removes pixel stair-steps along the outline
+		v.sdf = gaussBlur(SignedDistance(v.sil.Mask, v.sil.W, v.sil.H), v.sil.W, v.sil.H, 0.9)
 		v.infl = inflationHeight(v.sil.Mask, v.sil.W, v.sil.H)
 	}
 	missing := -1
@@ -369,9 +372,10 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 			return nil, errEmpty
 		}
 		src := len(mesh.Tris)
-		Smooth(mesh, 2)
+		cleanSource(mesh)
 		prog("Simplifying", 0.5)
-		Decimate(mesh, 0, opt.BlockoutTolerance)
+		DecimateFloor(mesh, 0, opt.BlockoutTolerance, 0)
+		FlipFlatEdges(mesh, 4, 10)
 		mesh.ComputeNormals(30)
 		prog("Done", 1)
 		return &Reconstruction{Mesh: mesh, Style: opt.Style, Extents: E, Resolution: N, SourceTris: src}, nil
@@ -408,11 +412,11 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 		DebugLog("source components %d, removed %d specks", nComp, removed)
 	}
 	src := len(mesh.Tris)
-	Smooth(mesh, 1)
+	cleanSource(mesh)
 	prog("Spending polygon budget", 0.45)
-	if len(mesh.Tris) > opt.MaxTriangles {
+	if len(mesh.Tris) > opt.MaxTriangles && !opt.NoSimplify {
 		DecStats = [3]int{}
-		Decimate(mesh, opt.MaxTriangles, 0)
+		DecimateFloor(mesh, opt.MaxTriangles, 0, noiseFloor(N))
 		if DebugLog != nil {
 			_, a := mesh.componentsByArea()
 			DebugLog("decimated %d -> %d (components %d), rejects shared/link/flip %v", src, len(mesh.Tris), len(a), DecStats)
@@ -431,8 +435,8 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 			N = step.n
 			cand := MarchingTets(fb.field(N, step.detail))
 			cand.RemoveSmallComponents(0.002)
-			Smooth(cand, 1)
-			Decimate(cand, opt.MaxTriangles, 0)
+			cleanSource(cand)
+			DecimateFloor(cand, opt.MaxTriangles, 0, noiseFloor(N))
 			if len(cand.Tris) < len(mesh.Tris) {
 				mesh = cand
 			}
@@ -441,6 +445,7 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 			return nil, fmt.Errorf("this shape needs at least %d triangles; raise the polygon limit", len(mesh.Tris))
 		}
 	}
+	FlipFlatEdges(mesh, 4, 10)
 	mesh.ComputeNormals(normalAngle(len(mesh.Tris)))
 	prog("Done", 1)
 	return &Reconstruction{Mesh: mesh, Style: opt.Style, Extents: E, Resolution: N, SourceTris: src}, nil
@@ -498,6 +503,15 @@ func autoStyle(views []*preparedView) string {
 	return "rounded"
 }
 
+// cleanSource removes residual voxel-scale noise from the source surface.
+func cleanSource(m *Mesh) {
+	Smooth(m, 1)
+}
+
+// noiseFloor is the deviation below which the source carries no real
+// information (sub-voxel residue), used by the simplifier.
+func noiseFloor(N int) float64 { return 0.5 / float64(N) }
+
 func labelRank(l string) int {
 	for i, x := range labelPriority {
 		if x == l {
@@ -553,7 +567,10 @@ func (fb *fieldBuilder) field(N int, detail bool) *Grid {
 	var o Vec3
 	for a := 0; a < 3; a++ {
 		n[a] = int(math.Ceil(E[a]/h)) + 5
-		o[a] = -float64(n[a]-1) * h / 2
+		// offset by a non-round fraction of a voxel so flat faces of the
+		// model (often exactly at +-E/2) never coincide with lattice planes,
+		// which would make the mesher zig-zag and dimple them
+		o[a] = -float64(n[a]-1)*h/2 + []float64{0.2913, 0.3719, 0.4271}[a]*h
 	}
 	g := &Grid{NX: n[0], NY: n[1], NZ: n[2], Origin: o, H: h, F: make([]float32, n[0]*n[1]*n[2])}
 	for i := range g.F {
@@ -643,8 +660,8 @@ func (fb *fieldBuilder) field(N int, detail bool) *Grid {
 		}
 	}
 
-	// remove slice-to-slice terracing of the section/inflation terms
-	if fb.opt.Roundness > 0 || fb.opt.Organic || fb.missing >= 0 {
+	// remove voxel terracing (slice-wise section terms, column-wise carving)
+	if fb.opt.Roundness > 0 || fb.opt.Organic || fb.missing >= 0 || (detail && opt.Detail > 0) {
 		g.Blur(1)
 	}
 	// closed boundary
