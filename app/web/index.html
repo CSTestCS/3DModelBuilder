@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>3D Model Builder</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="app.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+</head>
+<body>
+<header>
+  <div class="brand">3D Model Builder <span class="offline">offline</span></div>
+  <div class="steps">
+    <span class="step" id="step1">1 · Import</span>
+    <span class="step" id="step2">2 · Label views</span>
+    <span class="step" id="step3">3 · Build</span>
+    <span class="step" id="step4">4 · Export FBX</span>
+  </div>
+  <div class="actions">
+    <button id="importBtn" class="primary">Import images…</button>
+    <input type="file" id="fileInput" accept="image/*,.bmp,.tif,.tiff,.webp" multiple hidden>
+    <button id="quitBtn" class="ghost" hidden>Quit</button>
+  </div>
+</header>
+
+<main>
+  <!-- Reference sheet -->
+  <section class="panel sheet-panel">
+    <div class="panel-head">
+      <div class="tabs" id="imageTabs"></div>
+    </div>
+    <div class="sheet-wrap" id="sheetWrap">
+      <div class="empty" id="sheetEmpty">
+        <div class="big">Drop reference images here</div>
+        <div>or click <b>Import images…</b> — a single photo, several photos, or a full reference sheet.</div>
+        <div class="hint">PNG · JPG · BMP · GIF · TIFF · WEBP</div>
+      </div>
+      <canvas id="sheetCanvas"></canvas>
+    </div>
+    <div class="panel-foot">
+      <label title="How strongly the object must differ from the background to be detected">Detection sensitivity
+        <input type="range" id="detectSens" min="0" max="1" step="0.05" value="0.5"></label>
+      <button id="redetectBtn">Re-detect views</button>
+      <span class="hint">Drag on the image to add a view · click a box to select it · <kbd>Del</kbd> removes it</span>
+    </div>
+  </section>
+
+  <!-- Views -->
+  <section class="panel views-panel">
+    <div class="panel-head">
+      <h2>Detected views <span id="viewCount" class="muted"></span></h2>
+      <label class="small"><input type="checkbox" id="showIgnored" checked> show ignored</label>
+    </div>
+    <div class="legend">Assign each view a direction. Leave perspective shots, close-ups and swatches on <b>Ignore</b>.
+      <details><summary>Direction conventions</summary>
+        <ul>
+          <li><b>Front</b>: object faces you.</li>
+          <li><b>Back</b>: seen from behind.</li>
+          <li><b>Right</b>: camera on the right of the Front view – the object's front points <i>left</i> in the picture.</li>
+          <li><b>Left</b>: the object's front points <i>right</i>.</li>
+          <li><b>Top</b>: looking down, object's front at the <i>bottom</i> of the picture.</li>
+          <li><b>Bottom</b>: looking up, object's front at the <i>top</i> of the picture.</li>
+        </ul>
+        Use <b>Rotate</b>/<b>Mirror</b> if a view on your sheet is drawn differently. The preview shows the silhouette the app will use (dimmed = background).
+      </details>
+    </div>
+    <div class="view-list" id="viewList"></div>
+  </section>
+
+  <!-- 3D -->
+  <section class="panel model-panel">
+    <div class="viewport" id="viewport">
+      <div class="empty" id="modelEmpty">
+        <div class="big">No model yet</div>
+        <div>Label at least one view, then press <b>Build blockout</b>.</div>
+      </div>
+      <div class="busy" id="busy" hidden><div class="spinner"></div><div id="busyText">Building…</div></div>
+      <div class="overlay-stats" id="stats"></div>
+      <div class="view-toggles">
+        <label><input type="checkbox" id="tglTexture" checked> Texture</label>
+        <label><input type="checkbox" id="tglWire" checked> Wireframe</label>
+        <button id="resetCam" class="ghost small">Reset view</button>
+      </div>
+    </div>
+    <div class="controls">
+      <div class="row">
+        <button id="blockoutBtn" class="primary">Build blockout</button>
+        <span class="muted small">fewest polygons that keep the overall shape</span>
+      </div>
+      <div class="row">
+        <label>Max polygons (triangles)
+          <input type="number" id="maxPolys" min="12" max="1000000" step="100" value="5000"></label>
+        <button id="rebuildBtn" class="primary" disabled>Rebuild with poly limit</button>
+      </div>
+      <div class="row options">
+        <label title="Intersect the shape with a rounded inflation of the primary view. Best for characters, creatures and organic shapes; turn off for hard-surface objects."><input type="checkbox" id="optOrganic"> Organic rounding</label>
+        <label title="Project the reference images onto the model as a texture"><input type="checkbox" id="optTexture" checked> Project texture</label>
+        <label title="Used when only one direction is available (e.g. only a front view): how thick to make the model">Depth (single view)
+          <input type="range" id="optDepth" min="0.2" max="2" step="0.1" value="1"></label>
+      </div>
+      <div class="row export">
+        <label>Name <input type="text" id="modelName" value="Model" size="12"></label>
+        <label title="Length of the model's longest side in the exported file">Size (m) <input type="number" id="exportSize" value="1.0" min="0.001" step="0.1"></label>
+        <button id="exportBtn" class="accent" disabled>Export .fbx…</button>
+      </div>
+      <div class="status" id="status"></div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
