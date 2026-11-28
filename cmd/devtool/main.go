@@ -8,8 +8,10 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 
 	"github.com/cstestcs/3dmodelbuilder/core"
 )
@@ -20,8 +22,20 @@ func main() {
 	sens := flag.Float64("sens", 0.5, "sensitivity")
 	spec := flag.String("views", "", "idx:label[:rot[:flip]],...")
 	maxTris := flag.Int("max", 0, "max triangles (0 = blockout)")
-	organic := flag.Bool("organic", false, "organic rounding")
+	organic := flag.Bool("organic", false, "organic (round limbs)")
+	truthPath := flag.String("truth", "", "ground-truth OBJ for error measurement")
+	flag.StringVar(&depthOnly, "depthonly", "", "comma list of labels that get depth")
+	flag.BoolVar(&useDepth, "depth", false, "use the depth network")
+	round := flag.Float64("round", 0.7, "roundness 0..1")
+	detail := flag.Float64("detail", 0.5, "surface detail 0..1")
+	cpuprof := flag.String("cpuprofile", "", "write CPU profile")
 	flag.Parse()
+	if *cpuprof != "" {
+		f, _ := os.Create(*cpuprof)
+		pprof.StartCPUProfile(f)
+		defer pprof.StopCPUProfile()
+	}
+	core.DebugLog = func(f string, a ...interface{}) { fmt.Printf("  [debug] "+f+"\n", a...) }
 	os.MkdirAll(*out, 0o755)
 	img, alpha, err := core.LoadImageFile(*in)
 	if err != nil {
@@ -38,10 +52,35 @@ func main() {
 	}
 	os.WriteFile(filepath.Join(*out, "detect.png"), core.EncodePNG(ov), 0o644)
 	if *spec != "" {
-		m := runBuild(img, alpha, views, *spec, *maxTris, *organic, filepath.Join(*out, fmt.Sprintf("model_%d", *maxTris)))
-		png := core.EncodePNG(m.Texture.ToImage())
-		os.WriteFile(filepath.Join(*out, "model_tex.png"), png, 0o644)
-		fbx := core.ExportFBX(m, core.ExportOptions{Name: "Model", SizeMeters: 1.7, TextureFile: "model_tex.png", TexturePNG: png, CenterOnBase: true})
+		opt := core.BuildOptions{MaxTriangles: *maxTris, Organic: *organic, Roundness: *round, Detail: *detail}
+		m := runBuild(img, alpha, views, *spec, opt, filepath.Join(*out, fmt.Sprintf("model_%d", *maxTris)))
+		if *truthPath != "" {
+			truth, err := loadOBJ(*truthPath)
+			if err != nil {
+				panic(err)
+			}
+			best := [2]float64{1e9, 0}
+			for rot := 0; rot < 4; rot++ { // orientation of the OBJ export is not known
+				for _, mir := range []float64{1, -1} {
+					tm := &core.Mesh{Tris: truth.Tris}
+					a := float64(rot) * math.Pi / 2
+					for _, q := range truth.Pos {
+						tm.Pos = append(tm.Pos, core.Vec3{mir * (q[0]*math.Cos(a) + q[2]*math.Sin(a)), q[1], -q[0]*math.Sin(a) + q[2]*math.Cos(a)})
+					}
+					if mir < 0 {
+						for i := range tm.Tris {
+							tm.Tris[i] = [3]int32{truth.Tris[i][0], truth.Tris[i][2], truth.Tris[i][1]}
+						}
+					}
+					mean, mx := surfaceError(m, tm)
+					if mean < best[0] {
+						best = [2]float64{mean, mx}
+					}
+				}
+			}
+			fmt.Printf("  error vs truth: mean %.2f%%  max %.2f%% (of size)\n", best[0], best[1])
+		}
+		fbx := core.ExportFBX(m, core.ExportOptions{Name: "Model", SizeMeters: 1.7, CenterOnBase: true})
 		os.WriteFile(filepath.Join(*out, fmt.Sprintf("model_%d.fbx", *maxTris)), fbx, 0o644)
 	}
 }

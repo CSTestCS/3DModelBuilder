@@ -39,7 +39,7 @@ func sphereViews(t *testing.T) []ViewInput {
 	img := makeSheet()
 	views := DetectViews(img, nil, 0.5)
 	disc := ExtractSilhouette(img, nil, views[0].Rect, 0.5)
-	return []ViewInput{{LabelFront, disc}, {LabelRight, disc}, {LabelTop, disc}}
+	return []ViewInput{{Label: LabelFront, Sil: disc}, {Label: LabelRight, Sil: disc}, {Label: LabelTop, Sil: disc}}
 }
 
 func TestBuildSphereBlockoutAndCap(t *testing.T) {
@@ -47,26 +47,56 @@ func TestBuildSphereBlockoutAndCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(r.Mesh.Tris); n > 400 || n < 20 {
+	if n := len(r.Mesh.Tris); n > 1500 || n < 20 {
 		t.Fatalf("blockout triangle count %d out of expected range", n)
 	}
 	for _, cap := range []int{100, 1000, 6000} {
-		r, err := Build(sphereViews(t), BuildOptions{MaxTriangles: cap, Texture: true})
+		r, err := Build(sphereViews(t), BuildOptions{MaxTriangles: cap, Roundness: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(r.Mesh.Tris) > cap {
 			t.Fatalf("cap %d exceeded: %d", cap, len(r.Mesh.Tris))
 		}
-		// visual hull of three orthogonal discs (Steinmetz solid) has volume
-		// 8(2-sqrt2) r^3 for r=0.5: ~0.586; a sphere is 0.524.
+		// three disc silhouettes with round cross-sections: a sphere (0.5236)
+		// rather than the boxy visual hull (Steinmetz solid, 0.586)
 		vol := r.Mesh.SignedVolume()
-		if cap >= 1000 && (vol < 0.5 || vol > 0.62) {
+		if cap >= 1000 && math.Abs(vol-0.5236) > 0.02 {
 			t.Fatalf("cap %d: unexpected volume %.3f", cap, vol)
 		}
-		if len(r.Mesh.UV) != 3*len(r.Mesh.Tris) || r.Mesh.Texture == nil {
-			t.Fatal("missing texture/uv")
+	}
+}
+
+func TestPureHullIsSteinmetz(t *testing.T) {
+	r, err := Build(sphereViews(t), BuildOptions{MaxTriangles: 4000, Roundness: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := r.Mesh.SignedVolume(); math.Abs(v-0.586) > 0.025 {
+		t.Fatalf("expected Steinmetz volume ~0.586, got %.3f", v)
+	}
+}
+
+// Higher budgets must reproduce the shape more precisely.
+func TestBudgetImprovesAccuracy(t *testing.T) {
+	var prev float64 = 1e9
+	for _, cap := range []int{60, 400, 3000} {
+		r, err := Build(sphereViews(t), BuildOptions{MaxTriangles: cap, Roundness: 1})
+		if err != nil {
+			t.Fatal(err)
 		}
+		maxDev := 0.0
+		for _, tr := range r.Mesh.Tris { // deviation of face centres from the sphere
+			c := r.Mesh.Pos[tr[0]].Add(r.Mesh.Pos[tr[1]]).Add(r.Mesh.Pos[tr[2]]).Scale(1.0 / 3)
+			maxDev = math.Max(maxDev, math.Abs(c.Len()-0.5))
+		}
+		if maxDev >= prev {
+			t.Fatalf("cap %d: deviation %.4f did not improve on %.4f", cap, maxDev, prev)
+		}
+		prev = maxDev
+	}
+	if prev > 0.01 {
+		t.Fatalf("3000-triangle sphere deviates by %.4f", prev)
 	}
 }
 
@@ -74,7 +104,7 @@ func TestSingleViewInflation(t *testing.T) {
 	img := makeSheet()
 	views := DetectViews(img, nil, 0.5)
 	disc := ExtractSilhouette(img, nil, views[0].Rect, 0.5)
-	r, err := Build([]ViewInput{{LabelFront, disc}}, BuildOptions{MaxTriangles: 2000})
+	r, err := Build([]ViewInput{{Label: LabelFront, Sil: disc}}, BuildOptions{MaxTriangles: 2000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,15 +118,15 @@ func TestSingleViewInflation(t *testing.T) {
 }
 
 func TestFBXHeader(t *testing.T) {
-	r, err := Build(sphereViews(t), BuildOptions{MaxTriangles: 200, Texture: true})
+	r, err := Build(sphereViews(t), BuildOptions{MaxTriangles: 200, Roundness: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := ExportFBX(r.Mesh, ExportOptions{Name: "Ball", TextureFile: "ball.png", TexturePNG: []byte{1, 2, 3}})
+	data := ExportFBX(r.Mesh, ExportOptions{Name: "Ball"})
 	if !bytes.HasPrefix(data, []byte("Kaydara FBX Binary  \x00\x1a\x00")) {
 		t.Fatal("bad header")
 	}
-	if !bytes.Contains(data, []byte("PolygonVertexIndex")) || !bytes.Contains(data, []byte("LayerElementUV")) {
+	if !bytes.Contains(data, []byte("PolygonVertexIndex")) || !bytes.Contains(data, []byte("LayerElementNormal")) {
 		t.Fatal("missing geometry nodes")
 	}
 }

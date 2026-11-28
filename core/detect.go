@@ -157,6 +157,9 @@ func DetectViews(img *RGB, alpha []uint8, sensitivity float64) []DetectedView {
 		if fill < 0.06 {
 			continue // frames, sparse text
 		}
+		if float64(r.W*r.H) > total*0.8 && fill < 0.6 {
+			continue // gutters/frames around panels spanning the sheet
+		}
 		aspect := float64(maxi(r.W, r.H)) / float64(mini(r.W, r.H))
 		if aspect > 8 {
 			continue // banners, titles, separator lines
@@ -202,6 +205,10 @@ type Silhouette struct {
 	// tight bounding box of the mask inside the crop
 	BX0, BY0, BX1, BY1 int // BX1/BY1 exclusive
 	Crop               *RGB
+	// Holes marks enclosed background-coloured regions that were filled.
+	// They may be dark parts of the object or real openings (a handle,
+	// a gap between arm and body); depth decides later.
+	Holes []bool
 }
 
 // ExtractSilhouette segments the dominant object inside rect.
@@ -265,8 +272,16 @@ func ExtractSilhouette(img *RGB, alpha []uint8, rect Rect, sensitivity float64) 
 	for i := range mask {
 		mask[i] = labels[i] > 0 && keep[labels[i]-1]
 	}
-	mask = FillHoles(mask, w, h)
-	s := &Silhouette{W: w, H: h, Mask: mask, Crop: crop}
+	var holes []bool
+	if alpha == nil {
+		filled := FillHoles(mask, w, h)
+		holes = make([]bool, len(mask))
+		for i := range mask {
+			holes[i] = filled[i] && !mask[i]
+		}
+		mask = filled
+	}
+	s := &Silhouette{W: w, H: h, Mask: mask, Crop: crop, Holes: holes}
 	s.computeBBox()
 	return s
 }
@@ -300,6 +315,9 @@ func (s *Silhouette) computeBBox() {
 func (s *Silhouette) Transformed(rot int, flip bool) *Silhouette {
 	m, w, h := TransformMask(s.Mask, s.W, s.H, rot, flip)
 	out := &Silhouette{W: w, H: h, Mask: m, Crop: s.Crop.Transform(rot, flip)}
+	if s.Holes != nil {
+		out.Holes, _, _ = TransformMask(s.Holes, s.W, s.H, rot, flip)
+	}
 	out.computeBBox()
 	return out
 }

@@ -1,0 +1,8 @@
+da2s_fp16.safetensors is the Depth Anything V2 Small model
+(https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf),
+converted from float32 to float16 with cmd/packmodel.
+
+Depth Anything V2 Small is licensed under the Apache License, Version 2.0:
+https://www.apache.org/licenses/LICENSE-2.0
+
+Citation: Yang et al., "Depth Anything V2", 2024.

@@ -4,6 +4,12 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 const $ = (id) => document.getElementById(id);
 const LABELS = ['ignore', 'front', 'back', 'left', 'right', 'top', 'bottom'];
 const LABEL_TEXT = { ignore: 'Ignore', front: 'Front', back: 'Back', left: 'Left', right: 'Right', top: 'Top', bottom: 'Bottom' };
+// shown in the dropdown: says which way the object must face in that view
+const LABEL_LONG = {
+  ignore: 'Ignore', front: 'Front', back: 'Back',
+  right: 'Right side  (faces →)', left: 'Left side  (faces ←)',
+  top: 'Top  (front ↓)', bottom: 'Bottom  (front ↑)',
+};
 
 const state = {
   images: [],         // {id, name, w, h, el}
@@ -243,6 +249,7 @@ window.addEventListener('mouseup', () => {
     }
   } else if (drag.moved) {
     refreshThumb(drag.v);
+    prepare(drag.v);
   }
   drag = null;
   drawSheet();
@@ -283,7 +290,7 @@ function renderViews() {
       <div class="thumb"><img alt=""></div>
       <div class="fields">
         <div class="top"><span class="num">${i + 1}</span>
-          <span class="lbl"><select>${LABELS.map((l) => `<option value="${l}">${LABEL_TEXT[l]}</option>`).join('')}</select></span>
+          <span class="lbl"><select>${LABELS.map((l) => `<option value="${l}">${LABEL_LONG[l]}</option>`).join('')}</select></span>
           <button class="del ghost" title="Remove this view">✕</button></div>
         <div class="sub">
           <label>Rotate <select class="rot"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></label>
@@ -299,13 +306,13 @@ function renderViews() {
       v.label = sel.value;
       sel.classList.toggle('labeled', v.label !== 'ignore');
       card.classList.toggle('ignored', v.label === 'ignore');
-      if (v.label !== 'ignore') refreshThumb(v);
+      if (v.label !== 'ignore') { refreshThumb(v); prepare(v); }
       drawSheet(); updateSteps();
     };
     card.querySelector('.rot').value = String(v.rot);
-    card.querySelector('.rot').onchange = (e) => { v.rot = +e.target.value; refreshThumb(v); };
+    card.querySelector('.rot').onchange = (e) => { v.rot = +e.target.value; refreshThumb(v); prepare(v); };
     card.querySelector('.flip').checked = v.flip;
-    card.querySelector('.flip').onchange = (e) => { v.flip = e.target.checked; refreshThumb(v); };
+    card.querySelector('.flip').onchange = (e) => { v.flip = e.target.checked; refreshThumb(v); prepare(v); };
     card.querySelector('.sens').value = v.sens;
     card.querySelector('.sens').onchange = (e) => { v.sens = +e.target.value; refreshThumb(v); };
     card.querySelector('.del').onclick = (e) => { e.stopPropagation(); deleteView(v.uid); };
@@ -317,6 +324,15 @@ function renderViews() {
   });
 }
 $('showIgnored').onchange = renderViews;
+
+// start depth analysis in the background as soon as a view is labelled
+function viewPayload(v) {
+  return { imageId: v.imageId, x: v.x, y: v.y, w: v.w, h: v.h, label: v.label, rot: v.rot, flip: v.flip, sensitivity: v.sens };
+}
+function prepare(v) {
+  if (v.label === 'ignore' || !$('optDepth').checked) return;
+  fetch('/api/prepare', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(viewPayload(v)) }).catch(() => {});
+}
 
 async function refreshThumb(v) {
   try {
@@ -348,7 +364,6 @@ const rim = new THREE.DirectionalLight(0x9fb8ff, 0.8); rim.position.set(-3, 1, -
 const grid = new THREE.GridHelper(4, 40, 0x3c4352, 0x2a2f3a);
 scene.add(grid);
 let modelGroup = null;
-let texture = null;
 
 function resizeViewer() {
   const w = viewport.clientWidth, h = viewport.clientHeight;
@@ -373,32 +388,23 @@ async function showModel(build) {
   const n = new Uint32Array(buf, 0, 1)[0];
   const pos = new Float32Array(buf, 4, n * 3);
   const nrm = new Float32Array(buf, 4 + n * 12, n * 3);
-  const uv = new Float32Array(buf, 4 + n * 24, n * 2);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   geo.computeBoundingBox();
-  if (texture) { texture.dispose(); texture = null; }
-  if (build.hasTexture) {
-    texture = await new THREE.TextureLoader().loadAsync(`/api/texture?id=${build.id}&t=${Date.now()}`);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = 8;
-  }
   if (modelGroup) {
     scene.remove(modelGroup);
     modelGroup.traverse((o) => { o.geometry?.dispose(); o.material?.dispose?.(); });
   }
   modelGroup = new THREE.Group();
-  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.75, metalness: 0.0, map: null,
-    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, side: THREE.DoubleSide });
+  const mat = new THREE.MeshStandardMaterial({ color: 0xc3c8d2, roughness: 0.62, metalness: 0.0,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'model';
   const wire = new THREE.LineSegments(new THREE.WireframeGeometry(geo),
-    new THREE.LineBasicMaterial({ color: 0x9fd0ff, transparent: true, opacity: 0.35 }));
+    new THREE.LineBasicMaterial({ color: 0x4c8dff, transparent: true, opacity: 0.45 }));
   wire.name = 'wire';
   modelGroup.add(mesh, wire);
-  // sit on the grid
   const bb = geo.boundingBox;
   modelGroup.position.y = -bb.min.y - 0.5;
   grid.position.y = -0.5;
@@ -411,38 +417,46 @@ async function showModel(build) {
 function applyToggles() {
   if (!modelGroup) return;
   const mesh = modelGroup.getObjectByName('model');
-  mesh.material.map = $('tglTexture').checked ? texture : null;
-  mesh.material.color.set(mesh.material.map ? 0xffffff : 0xb8bfcc);
+  mesh.material.flatShading = $('tglFlat').checked;
   mesh.material.needsUpdate = true;
   modelGroup.getObjectByName('wire').visible = $('tglWire').checked;
 }
-$('tglTexture').onchange = applyToggles;
+$('tglFlat').onchange = applyToggles;
 $('tglWire').onchange = applyToggles;
 
 // ---------------------------------------------------------------- build / export
+const STYLE_NAME = { hard: 'hard-surface', rounded: 'rounded', organic: 'organic' };
 async function build(maxTriangles) {
-  const views = state.views.filter((v) => v.label !== 'ignore')
-    .map((v) => ({ imageId: v.imageId, x: v.x, y: v.y, w: v.w, h: v.h, label: v.label, rot: v.rot, flip: v.flip, sensitivity: v.sens }));
+  const views = state.views.filter((v) => v.label !== 'ignore').map(viewPayload);
   if (!views.length) { toast('Label at least one view (Front, Side, Top…) first.', true); return; }
   busy(true, maxTriangles ? `Building with ≤ ${maxTriangles.toLocaleString()} polygons…` : 'Building blockout…');
   status('');
+  // show server-side progress (depth analysis, carving, simplification)
+  const poll = setInterval(async () => {
+    try {
+      const p = await (await fetch('/api/progress')).json();
+      if (p.stage) $('busyText').textContent = p.stage + (p.frac > 0 && p.frac < 1 ? ` (${Math.round(p.frac * 100)}%)` : '') + '…';
+    } catch (_) {}
+  }, 300);
   try {
     const res = await api('/api/build', {
-      views, maxTriangles, organic: $('optOrganic').checked, texture: $('optTexture').checked,
-      depthScale: +$('optDepth').value, name: $('modelName').value,
+      views, maxTriangles, style: $('optStyle').value, useDepth: $('optDepth').checked,
+      detail: +$('optDetail').value, depthScale: +$('optThick').value, name: $('modelName').value,
     });
     const b = await res.json();
     state.build = b;
     await showModel(b);
     $('stats').textContent = `${b.triangles.toLocaleString()} triangles · ${b.vertices.toLocaleString()} vertices\n` +
-      `${maxTriangles ? 'limit ' + maxTriangles.toLocaleString() : 'blockout'} · ${b.views} view(s) · ${b.ms} ms`;
-    status(maxTriangles ? `Rebuilt: ${b.triangles.toLocaleString()} triangles (limit ${maxTriangles.toLocaleString()}).`
-      : `Blockout built with ${b.triangles} triangles. Set a polygon limit to rebuild with more detail.`);
-    if (!maxTriangles) $('maxPolys').value = Math.max(500, Math.round(b.triangles * 10 / 100) * 100);
+      (maxTriangles ? `limit ${maxTriangles.toLocaleString()} of a ${b.sourceTris.toLocaleString()}-triangle\ndetail surface` : 'blockout') +
+      `\n${STYLE_NAME[b.style] || b.style} · ${b.views} view(s) · ${(b.ms / 1000).toFixed(1)} s`;
+    status(maxTriangles ? `Rebuilt: ${b.triangles.toLocaleString()} triangles (limit ${maxTriangles.toLocaleString()}). Raise the limit for finer detail and rounder curves.`
+      : `Blockout built with ${b.triangles} triangles. Set a polygon limit and rebuild to model the detail.`);
+    if (b.style && $('optStyle').value === 'auto') $('optStyle').options[0].textContent = `Auto (${STYLE_NAME[b.style] || b.style})`;
   } catch (e) {
     status('Build failed: ' + e.message, true);
     toast(e.message, true);
   } finally {
+    clearInterval(poll);
     busy(false);
     updateSteps();
   }
@@ -463,7 +477,7 @@ $('exportBtn').onclick = async () => {
     if ((res.headers.get('Content-Type') || '').includes('json')) {
       const r = await res.json();
       if (r.cancelled) return;
-      status(`Saved ${r.path}${r.texture ? ' (+ ' + r.texture + ')' : ''}`);
+      status(`Saved ${r.path}`);
       toast('FBX exported');
     } else {
       const blob = await res.blob();
@@ -471,7 +485,7 @@ $('exportBtn').onclick = async () => {
       a.href = URL.createObjectURL(blob);
       a.download = ($('modelName').value.trim() || 'Model').replace(/[^\w\- ]/g, '').replace(/ /g, '_') + '.fbx';
       document.body.appendChild(a); a.click(); a.remove();
-      status('FBX downloaded (texture is embedded in the file).');
+      status('FBX downloaded.');
     }
   } catch (e) { status('Export failed: ' + e.message, true); }
 };

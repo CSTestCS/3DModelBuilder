@@ -20,14 +20,12 @@ func (a Vec3) Norm() Vec3 {
 	return a.Scale(1 / l)
 }
 
-// Mesh is an indexed triangle mesh. Per-corner attributes (UV, normals) are
-// stored in triangle-corner order: corner c of triangle t is at 3*t+c.
+// Mesh is an indexed triangle mesh. Per-corner normals are stored in
+// triangle-corner order: corner c of triangle t is at 3*t+c.
 type Mesh struct {
 	Pos     []Vec3
 	Tris    [][3]int32
-	UV      [][2]float64 // per corner
-	Normals []Vec3       // per corner
-	Texture *RGB
+	Normals []Vec3 // per corner
 }
 
 func (m *Mesh) FaceNormal(t int) Vec3 {
@@ -108,4 +106,68 @@ func (m *Mesh) Bounds() (Vec3, Vec3) {
 		}
 	}
 	return lo, hi
+}
+
+// componentsByArea labels connected components (by shared vertices) and
+// returns per-triangle component ids and each component's area.
+func (m *Mesh) componentsByArea() ([]int32, []float64) {
+	parent := make([]int32, len(m.Pos))
+	for i := range parent {
+		parent[i] = int32(i)
+	}
+	var find func(int32) int32
+	find = func(x int32) int32 {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	for _, t := range m.Tris {
+		a, b, c := find(t[0]), find(t[1]), find(t[2])
+		parent[b] = a
+		parent[find(c)] = find(a)
+	}
+	ids := map[int32]int32{}
+	comp := make([]int32, len(m.Tris))
+	var area []float64
+	for ti, t := range m.Tris {
+		r := find(t[0])
+		id, ok := ids[r]
+		if !ok {
+			id = int32(len(area))
+			ids[r] = id
+			area = append(area, 0)
+		}
+		comp[ti] = id
+		area[id] += m.FaceNormal(ti).Len() / 2
+	}
+	return comp, area
+}
+
+// RemoveSmallComponents drops disconnected pieces whose surface area is
+// below frac of the largest piece (carving specks, segmentation noise).
+func (m *Mesh) RemoveSmallComponents(frac float64) int {
+	comp, area := m.componentsByArea()
+	if len(area) <= 1 {
+		return 0
+	}
+	mx := 0.0
+	for _, a := range area {
+		if a > mx {
+			mx = a
+		}
+	}
+	var keep [][3]int32
+	removed := map[int32]bool{}
+	for ti, t := range m.Tris {
+		if area[comp[ti]] >= frac*mx {
+			keep = append(keep, t)
+		} else {
+			removed[comp[ti]] = true
+		}
+	}
+	m.Tris = keep
+	m.Compact()
+	return len(removed)
 }

@@ -111,3 +111,39 @@ func SurfaceNets(g *Grid) *Mesh {
 	}
 	return m
 }
+
+// Blur applies a separable [1 4 6 4 1]/16 filter (sigma ~1 voxel) along
+// each axis, removing slice-to-slice terracing from the field.
+func (g *Grid) Blur(passes int) {
+	n := [3]int{g.NX, g.NY, g.NZ}
+	stride := [3]int{1, g.NX, g.NX * g.NY}
+	tmp := make([]float32, len(g.F))
+	for p := 0; p < passes; p++ {
+		for a := 0; a < 3; a++ {
+			s := stride[a]
+			na := n[a]
+			for i := range g.F {
+				// coordinate along axis a
+				ca := (i / s) % na
+				acc := 6 * g.F[i]
+				w := float32(6)
+				for _, o := range [2]int{1, 2} {
+					k := float32(4)
+					if o == 2 {
+						k = 1
+					}
+					if ca-o >= 0 {
+						acc += k * g.F[i-o*s]
+						w += k
+					}
+					if ca+o < na {
+						acc += k * g.F[i+o*s]
+						w += k
+					}
+				}
+				tmp[i] = acc / w
+			}
+			copy(g.F, tmp)
+		}
+	}
+}

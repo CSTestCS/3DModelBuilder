@@ -14,13 +14,13 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cstestcs/3dmodelbuilder/core"
+	"github.com/cstestcs/3dmodelbuilder/core/depth"
 )
 
 //go:embed web
@@ -39,24 +39,31 @@ type imageEntry struct {
 }
 
 type buildEntry struct {
-	Mesh   *core.Mesh
-	TexPNG []byte
-	Name   string
+	Mesh *core.Mesh
+	Name string
 }
 
 // Server holds application state.
 type Server struct {
-	mu      sync.Mutex
-	images  map[string]*imageEntry
-	builds  map[string]*buildEntry
-	nextID  int
-	Save    SaveDialog
-	OnQuit  func()
-	lastHit time.Time
+	mu     sync.Mutex
+	images map[string]*imageEntry
+	builds map[string]*buildEntry
+	nextID int
+	depths map[string]*depthEntry
+	// at most one depth inference at a time (memory), one build at a time
+	depthSem  chan struct{}
+	buildMu   sync.Mutex
+	pmu       sync.Mutex
+	progStage string
+	progFrac  float64
+	Save      SaveDialog
+	OnQuit    func()
+	lastHit   time.Time
 }
 
 func NewServer() *Server {
-	return &Server{images: map[string]*imageEntry{}, builds: map[string]*buildEntry{}}
+	return &Server{images: map[string]*imageEntry{}, builds: map[string]*buildEntry{},
+		depths: map[string]*depthEntry{}, depthSem: make(chan struct{}, 1)}
 }
 
 func (s *Server) newID(prefix string) string {
@@ -83,7 +90,8 @@ func (s *Server) Serve(ln net.Listener) string {
 	mux.HandleFunc("/api/silhouette", s.handleSilhouette)
 	mux.HandleFunc("/api/build", s.handleBuild)
 	mux.HandleFunc("/api/mesh", s.handleMesh)
-	mux.HandleFunc("/api/texture", s.handleTexture)
+	mux.HandleFunc("/api/prepare", s.handlePrepare)
+	mux.HandleFunc("/api/progress", s.handleProgress)
 	mux.HandleFunc("/api/export", s.handleExport)
 	mux.HandleFunc("/api/quit", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
@@ -279,25 +287,99 @@ func mini(a, b int) int {
 	return b
 }
 
+// ---------------------------------------------------------------- depth cache
+
+type depthEntry struct {
+	done chan struct{}
+	data []float32
+	err  error
+}
+
+func depthKey(v viewReq) string {
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%d|%v", v.ImageID, v.X, v.Y, v.W, v.H, v.Rot, v.Flip)
+}
+
+// depthFor returns the cached depth map for a view, computing it if needed.
+// Only one network inference runs at a time; others wait their turn.
+func (s *Server) depthFor(v viewReq, sil *core.Silhouette) ([]float32, error) {
+	key := depthKey(v)
+	s.mu.Lock()
+	e, ok := s.depths[key]
+	if !ok {
+		e = &depthEntry{done: make(chan struct{})}
+		s.depths[key] = e
+		s.mu.Unlock()
+		s.depthSem <- struct{}{}
+		s.setProgress(fmt.Sprintf("Analysing depth of %s view", strings.Title(v.Label)), 0)
+		e.data, e.err = depth.EstimateRGB(sil.Crop.Pix, sil.W, sil.H, func(f float64) {
+			s.setProgress(fmt.Sprintf("Analysing depth of %s view", strings.Title(v.Label)), f)
+		})
+		<-s.depthSem
+		close(e.done)
+		return e.data, e.err
+	}
+	s.mu.Unlock()
+	<-e.done
+	return e.data, e.err
+}
+
+func (s *Server) setProgress(stage string, frac float64) {
+	s.pmu.Lock()
+	s.progStage, s.progFrac = stage, frac
+	s.pmu.Unlock()
+}
+
+func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	writeJSON(w, map[string]interface{}{"stage": s.progStage, "frac": s.progFrac})
+}
+
+// handlePrepare starts depth analysis for a freshly labelled view in the
+// background so it is ready by the time the user builds.
+func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
+	var v viewReq
+	if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
+		httpErr(w, 400, err.Error())
+		return
+	}
+	w.WriteHeader(204)
+	if v.Label == "" || v.Label == core.LabelIgnore {
+		return
+	}
+	go func() {
+		sil, err := s.silhouette(v)
+		if err == nil {
+			s.depthFor(v, sil)
+		}
+	}()
+}
+
+// ---------------------------------------------------------------- build
+
 func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Views        []viewReq `json:"views"`
 		MaxTriangles int       `json:"maxTriangles"`
-		Organic      bool      `json:"organic"`
+		Style        string    `json:"style"`
+		Detail       float64   `json:"detail"`
+		UseDepth     bool      `json:"useDepth"`
 		DepthScale   float64   `json:"depthScale"`
-		Texture      bool      `json:"texture"`
 		Name         string    `json:"name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpErr(w, 400, err.Error())
 		return
 	}
-	if req.MaxTriangles > 1_000_000 {
-		req.MaxTriangles = 1_000_000
+	if req.MaxTriangles > 2_000_000 {
+		req.MaxTriangles = 2_000_000
 	}
 	if req.MaxTriangles > 0 && req.MaxTriangles < 12 {
 		req.MaxTriangles = 12
 	}
+	s.buildMu.Lock() // one build at a time
+	defer s.buildMu.Unlock()
+	t0 := time.Now()
 	var ins []core.ViewInput
 	for _, v := range req.Views {
 		if v.Label == "" || v.Label == core.LabelIgnore {
@@ -308,30 +390,34 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, 400, err.Error())
 			return
 		}
-		ins = append(ins, core.ViewInput{Label: v.Label, Sil: sil})
+		in := core.ViewInput{Label: v.Label, Sil: sil}
+		if req.UseDepth {
+			d, err := s.depthFor(v, sil)
+			if err != nil {
+				log.Printf("depth unavailable: %v", err)
+			} else {
+				in.Depth = d
+			}
+		}
+		ins = append(ins, in)
 	}
-	t0 := time.Now()
 	res, err := core.Build(ins, core.BuildOptions{
 		MaxTriangles: req.MaxTriangles,
-		Organic:      req.Organic,
+		Style:        req.Style,
+		Detail:       req.Detail,
 		DepthScale:   req.DepthScale,
-		Texture:      req.Texture,
-		TextureTile:  1024,
+		Progress:     func(stage string, f float64) { s.setProgress(stage, f) },
 	})
+	s.setProgress("", 0)
 	if err != nil {
 		httpErr(w, 400, err.Error())
 		return
 	}
-	var tex []byte
-	if res.Mesh.Texture != nil {
-		tex = core.EncodePNG(res.Mesh.Texture.ToImage())
-	}
 	name := sanitizeName(req.Name)
 	s.mu.Lock()
 	id := s.newID("build")
-	s.builds[id] = &buildEntry{Mesh: res.Mesh, TexPNG: tex, Name: name}
-	// keep memory bounded: drop older builds
-	for k := range s.builds {
+	s.builds[id] = &buildEntry{Mesh: res.Mesh, Name: name}
+	for k := range s.builds { // keep memory bounded
 		if k != id && len(s.builds) > 6 {
 			delete(s.builds, k)
 		}
@@ -342,9 +428,9 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 		"triangles":  len(res.Mesh.Tris),
 		"vertices":   len(res.Mesh.Pos),
 		"resolution": res.Resolution,
-		"fineTris":   res.FineTris,
+		"sourceTris": res.SourceTris,
+		"style":      res.Style,
 		"extents":    res.Extents,
-		"hasTexture": tex != nil,
 		"views":      len(ins),
 		"ms":         time.Since(t0).Milliseconds(),
 	})
@@ -372,8 +458,7 @@ func (s *Server) getBuild(id string) *buildEntry {
 	return s.builds[id]
 }
 
-// handleMesh streams a compact binary of the mesh (per-corner positions,
-// normals and UVs as float32) for the 3D preview.
+// handleMesh streams per-corner positions and normals as float32 for the preview.
 func (s *Server) handleMesh(w http.ResponseWriter, r *http.Request) {
 	b := s.getBuild(r.URL.Query().Get("id"))
 	if b == nil {
@@ -382,7 +467,7 @@ func (s *Server) handleMesh(w http.ResponseWriter, r *http.Request) {
 	}
 	m := b.Mesh
 	n := len(m.Tris) * 3
-	buf := make([]byte, 4+n*8*4)
+	buf := make([]byte, 4+n*6*4)
 	binary.LittleEndian.PutUint32(buf, uint32(n))
 	o := 4
 	put := func(f float64) {
@@ -403,27 +488,8 @@ func (s *Server) handleMesh(w http.ResponseWriter, r *http.Request) {
 		put(nn[1])
 		put(nn[2])
 	}
-	for i := 0; i < n; i++ {
-		if m.UV != nil {
-			put(m.UV[i][0])
-			put(m.UV[i][1])
-		} else {
-			put(0)
-			put(0)
-		}
-	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Write(buf)
-}
-
-func (s *Server) handleTexture(w http.ResponseWriter, r *http.Request) {
-	b := s.getBuild(r.URL.Query().Get("id"))
-	if b == nil || b.TexPNG == nil {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "image/png")
-	w.Write(b.TexPNG)
 }
 
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
@@ -441,14 +507,9 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if name == "Model" && b.Name != "" {
 		name = b.Name
 	}
-	download := q.Get("download") == "1" || s.Save == nil
-	texFile := ""
-	if b.TexPNG != nil {
-		texFile = name + "_texture.png"
-	}
-	opts := core.ExportOptions{Name: name, SizeMeters: size, TextureFile: texFile, TexturePNG: b.TexPNG, CenterOnBase: true}
-	if download {
-		data := core.ExportFBX(b.Mesh, opts)
+	opts := core.ExportOptions{Name: name, SizeMeters: size, CenterOnBase: true}
+	data := core.ExportFBX(b.Mesh, opts)
+	if q.Get("download") == "1" || s.Save == nil {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.fbx"`, name))
 		w.Write(data)
@@ -466,19 +527,10 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasSuffix(strings.ToLower(path), ".fbx") {
 		path += ".fbx"
 	}
-	if b.TexPNG != nil {
-		base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		opts.TextureFile = base + "_texture.png"
-		if err := os.WriteFile(filepath.Join(filepath.Dir(path), opts.TextureFile), b.TexPNG, 0o644); err != nil {
-			httpErr(w, 500, "could not write texture: "+err.Error())
-			return
-		}
-	}
-	data := core.ExportFBX(b.Mesh, opts)
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		httpErr(w, 500, "could not write file: "+err.Error())
 		return
 	}
 	log.Printf("exported %s (%d bytes)", path, len(data))
-	writeJSON(w, map[string]interface{}{"path": path, "bytes": len(data), "texture": opts.TextureFile})
+	writeJSON(w, map[string]interface{}{"path": path, "bytes": len(data)})
 }

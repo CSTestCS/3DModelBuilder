@@ -79,26 +79,35 @@
       <div class="busy" id="busy" hidden><div class="spinner"></div><div id="busyText">Building…</div></div>
       <div class="overlay-stats" id="stats"></div>
       <div class="view-toggles">
-        <label><input type="checkbox" id="tglTexture" checked> Texture</label>
         <label><input type="checkbox" id="tglWire" checked> Wireframe</label>
+        <label><input type="checkbox" id="tglFlat"> Flat shading</label>
         <button id="resetCam" class="ghost small">Reset view</button>
       </div>
     </div>
     <div class="controls">
       <div class="row">
         <button id="blockoutBtn" class="primary">Build blockout</button>
-        <span class="muted small">fewest polygons that keep the overall shape</span>
+        <span class="muted small">primary forms only, with the fewest polygons that keep them</span>
       </div>
       <div class="row">
         <label>Max polygons (triangles)
-          <input type="number" id="maxPolys" min="12" max="1000000" step="100" value="5000"></label>
+          <input type="number" id="maxPolys" min="12" max="2000000" step="1000" value="20000"></label>
         <button id="rebuildBtn" class="primary" disabled>Rebuild with poly limit</button>
+        <span class="muted small" title="The model is always reconstructed at full detail first; the limit decides how much of that detail (and how round the curves) survive.">budget for detail &amp; curvature</span>
       </div>
       <div class="row options">
-        <label title="Intersect the shape with a rounded inflation of the primary view. Best for characters, creatures and organic shapes; turn off for hard-surface objects."><input type="checkbox" id="optOrganic"> Organic rounding</label>
-        <label title="Project the reference images onto the model as a texture"><input type="checkbox" id="optTexture" checked> Project texture</label>
-        <label title="Used when only one direction is available (e.g. only a front view): how thick to make the model">Depth (single view)
-          <input type="range" id="optDepth" min="0.2" max="2" step="0.1" value="1"></label>
+        <label title="How cross-sections between your views are shaped. Auto decides from the silhouettes.">Shape
+          <select id="optStyle">
+            <option value="auto">Auto</option>
+            <option value="hard">Hard-surface (crisp)</option>
+            <option value="rounded">Rounded</option>
+            <option value="organic">Organic / character</option>
+          </select></label>
+        <label title="Estimate depth inside each view with the built-in depth model (runs locally, offline) and carve recesses, panels and relief into the model."><input type="checkbox" id="optDepth" checked> Model detail from depth</label>
+        <label title="How strongly estimated relief is carved">Detail strength
+          <input type="range" id="optDetail" min="0" max="1" step="0.05" value="1"></label>
+        <label title="Used only when a single direction is available (e.g. only a front view): thickness of the model">Thickness (1 view)
+          <input type="range" id="optThick" min="0.2" max="2" step="0.1" value="1"></label>
       </div>
       <div class="row export">
         <label>Name <input type="text" id="modelName" value="Model" size="12"></label>

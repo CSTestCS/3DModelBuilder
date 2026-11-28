@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -19,8 +20,9 @@ const (
 )
 
 // viewAxes describes how a labelled orthographic view maps to model space.
-// Model space: +X = right (as seen in the front view), +Y = up, +Z = towards
-// the front-view camera.
+// Model space: +Y up, +Z = the direction the object faces (towards the
+// front-view camera), +X = the object's LEFT side (= image right in the
+// front view).
 type viewAxes struct {
 	uAxis, vAxis int     // model axis increasing along image x / image y (down)
 	uSign, vSign float64 // direction
@@ -29,12 +31,14 @@ type viewAxes struct {
 }
 
 var axesByLabel = map[string]viewAxes{
-	LabelFront:  {0, 1, +1, -1, 2, Vec3{0, 0, 1}},
-	LabelBack:   {0, 1, -1, -1, 2, Vec3{0, 0, -1}},
-	LabelRight:  {2, 1, -1, -1, 0, Vec3{1, 0, 0}},  // camera on +X: object front faces image-left
-	LabelLeft:   {2, 1, +1, -1, 0, Vec3{-1, 0, 0}}, // camera on -X: object front faces image-right
-	LabelTop:    {0, 2, +1, +1, 1, Vec3{0, 1, 0}},  // front of object at the bottom of the image
-	LabelBottom: {0, 2, +1, -1, 1, Vec3{0, -1, 0}}, // front of object at the top of the image
+	LabelFront: {0, 1, +1, -1, 2, Vec3{0, 0, 1}},
+	LabelBack:  {0, 1, -1, -1, 2, Vec3{0, 0, -1}},
+	// Right = the object's own right side: the object faces image-right.
+	LabelRight: {2, 1, +1, -1, 0, Vec3{-1, 0, 0}},
+	// Left = the object's own left side: the object faces image-left.
+	LabelLeft:   {2, 1, -1, -1, 0, Vec3{1, 0, 0}},
+	LabelTop:    {0, 2, +1, +1, 1, Vec3{0, 1, 0}},  // object's front at the bottom of the image
+	LabelBottom: {0, 2, +1, -1, 1, Vec3{0, -1, 0}}, // object's front at the top of the image
 }
 
 var labelPriority = []string{LabelFront, LabelBack, LabelRight, LabelLeft, LabelTop, LabelBottom}
@@ -43,24 +47,38 @@ var labelPriority = []string{LabelFront, LabelBack, LabelRight, LabelLeft, Label
 type ViewInput struct {
 	Label string
 	Sil   *Silhouette
+	// Depth is the optional relative depth (disparity) map for the view's
+	// transformed crop (Sil.W x Sil.H), from the depth network.
+	Depth []float32
 }
 
 // BuildOptions control reconstruction.
 type BuildOptions struct {
-	// MaxTriangles: hard upper bound on triangles. <= 0 means "blockout"
-	// (as few polygons as possible while keeping the overall shape).
+	// MaxTriangles is the polygon (triangle) budget. <= 0 means "blockout":
+	// as few polygons as possible while keeping the overall form.
 	MaxTriangles int
-	// Organic intersects the hull with an inflated (rounded) version of the
-	// primary view: good for characters/creatures, worse for hard-surface.
+	// Style picks Roundness/Organic: "hard", "rounded", "organic", "auto"
+	// (chosen from the silhouettes) or "" / "custom" to use the fields below.
+	Style string
+	// Roundness of cross-sections between views: 0 = pure silhouette
+	// intersection (boxy), 1 = fully rounded (elliptical) sections.
+	Roundness float64
+	// Organic additionally limits thickness to the local width of the
+	// primary view, giving round limbs (characters, creatures).
 	Organic bool
-	// DepthScale scales inflated depth when an axis is not seen by any view.
+	// Detail (0..1) scales how strongly surface detail is carved: from the
+	// calibrated depth maps when available, otherwise from shading.
+	Detail float64
+	// ShadingDetail enables the (noisier) shading-based relief for views
+	// that have no depth map.
+	ShadingDetail bool
+	// DepthScale scales thickness when an axis is not seen by any view.
 	DepthScale float64
-	// BlockoutTolerance (fraction of the model size) for blockout mode.
+	// BlockoutTolerance (fraction of model size) for blockout mode.
 	BlockoutTolerance float64
-	// Texture enables projecting the view images into a texture atlas.
-	Texture     bool
-	TextureTile int
-	Progress    func(stage string, frac float64)
+	// SourceResolution overrides the voxel resolution of the detailed source surface.
+	SourceResolution int
+	Progress         func(stage string, frac float64)
 }
 
 type preparedView struct {
@@ -68,9 +86,13 @@ type preparedView struct {
 	ax    viewAxes
 	sil   *Silhouette
 	sdf   []float64 // signed distance in pixels over the crop
+	infl  []float64 // inflation half-thickness in pixels (negative outside)
 	// silhouette bbox in crop pixels (continuous)
 	x0, y0, x1, y1 float64
-	scale          float64 // model units per pixel (set during extent propagation)
+	scale          float64 // model units per pixel
+	inflNeg        []float64
+	detail         []float64
+	depth          []float64
 }
 
 func (p *preparedView) pixW() float64 { return p.x1 - p.x0 }
@@ -147,9 +169,33 @@ func inflationHeight(mask []bool, w, h int) []float64 {
 // Reconstruction holds the result.
 type Reconstruction struct {
 	Mesh       *Mesh
+	Style      string
 	Extents    Vec3
 	Resolution int
-	FineTris   int
+	SourceTris int
+}
+
+// group combines all views that look along the same model axis
+// (front+back, left+right, top+bottom) into one consensus field.
+type group struct {
+	depth  int
+	a, b   int // the two in-plane axes (a < b)
+	views  []*preparedView
+	sdf    []float32 // [ka*n[b]+kb] model units, <0 inside
+	infl   []float32 // inflation half-thickness, model units
+	area   float64
+	sample func(a, b float64) (float64, float64)
+}
+
+// fieldBuilder holds everything needed to evaluate the volume at a resolution.
+type fieldBuilder struct {
+	views    []*preparedView
+	groups   []*group
+	E        Vec3
+	missing  int
+	opt      BuildOptions
+	primary  *group
+	detailed bool
 }
 
 // Build reconstructs a mesh from labelled views.
@@ -162,8 +208,10 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 		opt.DepthScale = 1
 	}
 	if opt.BlockoutTolerance <= 0 {
-		opt.BlockoutTolerance = 0.012
+		opt.BlockoutTolerance = 0.005
 	}
+	opt.Roundness = clampf(opt.Roundness, 0, 1)
+	opt.Detail = clampf(opt.Detail, 0, 1)
 	var views []*preparedView
 	for _, in := range inputs {
 		lbl := strings.ToLower(in.Label)
@@ -179,27 +227,22 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 			}
 		}
 		if cnt < 16 {
-			return nil, fmt.Errorf("the %s view has an empty silhouette; adjust its region or sensitivity", lbl)
+			return nil, fmt.Errorf("the %s view has an empty silhouette; adjust its region or mask sensitivity", lbl)
 		}
-		views = append(views, &preparedView{label: lbl, ax: ax, sil: s,
-			x0: float64(s.BX0), y0: float64(s.BY0), x1: float64(s.BX1), y1: float64(s.BY1)})
+		pv := &preparedView{label: lbl, ax: ax, sil: s,
+			x0: float64(s.BX0), y0: float64(s.BY0), x1: float64(s.BX1), y1: float64(s.BY1)}
+		pv.resolveHoles(in.Depth)
+		pv.prepareDepth(in.Depth)
+		views = append(views, pv)
 	}
 	if len(views) == 0 {
 		return nil, errors.New("no labelled views: mark at least one view as Front/Back/Left/Right/Top/Bottom")
 	}
-	// order by priority so the reference view is the most informative one
-	ordered := make([]*preparedView, 0, len(views))
-	for _, l := range labelPriority {
-		for _, v := range views {
-			if v.label == l {
-				ordered = append(ordered, v)
-			}
-		}
-	}
-	views = ordered
+	sort.SliceStable(views, func(i, j int) bool { return labelRank(views[i].label) < labelRank(views[j].label) })
+	opt.applyStyle(views)
 	prog("Analysing views", 0.05)
 
-	// --- extent propagation ---
+	// --- extent propagation through shared axes ---
 	var E Vec3
 	known := [3]bool{}
 	ref := views[0]
@@ -231,48 +274,31 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 			changed = true
 		}
 	}
-	// views that could not be related (e.g. only front + top of a different part) – fall back to ref scale
 	for _, v := range views {
 		if v.scale == 0 {
 			v.scale = ref.scale
 		}
-	}
-
-	for _, v := range views {
 		v.sdf = SignedDistance(v.sil.Mask, v.sil.W, v.sil.H)
+		v.infl = inflationHeight(v.sil.Mask, v.sil.W, v.sil.H)
 	}
-
-	// --- inflation for an unobserved axis (single-direction input) ---
 	missing := -1
 	for a := 0; a < 3; a++ {
 		if !known[a] {
 			missing = a
 		}
 	}
-	var inflView *preparedView
-	var inflH []float64
-	if missing >= 0 || opt.Organic {
+	if missing >= 0 {
+		// thickness from inflating the views that look along the missing axis
+		mx := 0.0
 		for _, v := range views {
-			if missing < 0 || v.ax.dAxis == missing {
-				inflView = v
-				break
-			}
-		}
-		if inflView != nil {
-			inflH = negate(inflationHeight(inflView.sil.Mask, inflView.sil.W, inflView.sil.H))
-			if missing >= 0 {
-				mx := 0.0
-				for _, z := range inflH {
-					mx = math.Max(mx, -z)
-				}
-				E[missing] = 2 * mx * inflView.scale * opt.DepthScale
-				if E[missing] <= 0 {
-					E[missing] = 0.1
+			if v.ax.dAxis == missing {
+				for _, z := range v.infl {
+					mx = math.Max(mx, z*v.scale)
 				}
 			}
 		}
+		E[missing] = math.Max(2*mx*opt.DepthScale, 0.02)
 	}
-	// normalise so the longest side is 1
 	maxE := math.Max(E[0], math.Max(E[1], E[2]))
 	for a := 0; a < 3; a++ {
 		E[a] /= maxE
@@ -281,64 +307,247 @@ func Build(inputs []ViewInput, opt BuildOptions) (*Reconstruction, error) {
 		v.scale /= maxE
 	}
 
-	// --- choose resolution ---
-	fieldAt := func(N int) *Grid {
-		return buildField(views, inflView, inflH, missing, opt, E, N)
+	// --- consensus groups ---
+	var groups []*group
+	for d := 0; d < 3; d++ {
+		g := &group{depth: d}
+		for _, v := range views {
+			if v.ax.dAxis == d {
+				g.views = append(g.views, v)
+			}
+		}
+		if len(g.views) == 0 {
+			continue
+		}
+		g.a, g.b = otherAxes(d)
+		for _, v := range g.views {
+			cnt := 0
+			for _, m := range v.sil.Mask {
+				if m {
+					cnt++
+				}
+			}
+			g.area += float64(cnt) * v.scale * v.scale
+		}
+		g.area /= float64(len(g.views))
+		gg := g
+		gg.sample = func(pa, pb float64) (float64, float64) {
+			var sd, inf float64
+			for _, v := range gg.views {
+				var pu, pv float64
+				if v.ax.uAxis == gg.a {
+					pu, pv = pa, pb
+				} else {
+					pu, pv = pb, pa
+				}
+				px, py := v.toPixel(pu, pv, E)
+				sd += sampleField(v.sdf, v.sil.W, v.sil.H, px, py) * v.scale
+				inf += -sampleField(negInfl(v), v.sil.W, v.sil.H, px, py) * v.scale
+			}
+			n := float64(len(gg.views))
+			return sd / n, inf / n
+		}
+		groups = append(groups, g)
 	}
+	fb := &fieldBuilder{views: views, groups: groups, E: E, missing: missing, opt: opt}
+	for _, g := range groups {
+		if fb.primary == nil || g.area > fb.primary.area {
+			fb.primary = g
+		}
+	}
+
 	var mesh *Mesh
 	var N int
 	if opt.MaxTriangles <= 0 {
-		N = 72
-		prog("Carving volume", 0.2)
-		mesh = SurfaceNets(fieldAt(N))
-	} else {
-		// probe at a low resolution to estimate triangle density
-		probe := SurfaceNets(fieldAt(48))
-		t0 := float64(len(probe.Tris))
-		want := math.Max(float64(opt.MaxTriangles)*3, 8000)
-		N = int(48 * math.Sqrt(want/math.Max(t0, 1)))
-		if N < 48 {
-			N = 48
+		// blockout: medium resolution, no fine detail, simplify by tolerance
+		N = 112
+		prog("Building volume", 0.2)
+		// primary forms only: silhouettes + cross-section shaping, no carved detail
+		mesh = MarchingTets(fb.field(N, false))
+		mesh.RemoveSmallComponents(0.002)
+		if len(mesh.Tris) == 0 {
+			return nil, errEmpty
 		}
-		if N > 256 {
-			N = 256
-		}
-		prog("Carving volume", 0.2)
-		mesh = SurfaceNets(fieldAt(N))
-	}
-	fine := len(mesh.Tris)
-	if fine == 0 {
-		return nil, errors.New("the views do not overlap into a solid: check view labels, rotation and mirroring")
-	}
-	prog("Simplifying mesh", 0.5)
-	if opt.MaxTriangles <= 0 {
+		src := len(mesh.Tris)
+		Smooth(mesh, 2)
+		prog("Simplifying", 0.5)
 		Decimate(mesh, 0, opt.BlockoutTolerance)
-	} else if len(mesh.Tris) > opt.MaxTriangles {
-		Decimate(mesh, opt.MaxTriangles, 0)
-		// decimation can stall on awkward topology; fall back to coarser grids
-		for len(mesh.Tris) > opt.MaxTriangles && N > 16 {
-			N = N * 2 / 3
-			mesh = SurfaceNets(fieldAt(N))
-			Decimate(mesh, opt.MaxTriangles, 0)
+		mesh.ComputeNormals(30)
+		prog("Done", 1)
+		return &Reconstruction{Mesh: mesh, Style: opt.Style, Extents: E, Resolution: N, SourceTris: src}, nil
+	}
+	// detailed: always build the richest source surface, then spend the
+	// polygon budget where it matters most (quadric error simplification).
+	N = opt.SourceResolution
+	if N <= 0 {
+		// source detail grows with the budget; the budget is then spent
+		// adaptively by the simplifier
+		switch {
+		case opt.MaxTriangles <= 3000:
+			N = 160
+		case opt.MaxTriangles <= 20000:
+			N = 200
+		case opt.MaxTriangles <= 80000:
+			N = 256
+		default:
+			N = 320
 		}
 	}
-	mesh.ComputeNormals(opt.normalAngle())
-	if opt.Texture {
-		prog("Projecting texture", 0.85)
-		buildTexture(mesh, views, E, opt.TextureTile)
+	// keep the grid within memory/time limits
+	for N > 64 && gridCells(E, N) > 45_000_000 {
+		N = N * 9 / 10
 	}
+	prog("Building volume", 0.15)
+	mesh = MarchingTets(fb.field(N, opt.Detail > 0))
+	if len(mesh.Tris) == 0 {
+		return nil, errEmpty
+	}
+	nComp := len(func() []float64 { _, a := mesh.componentsByArea(); return a }())
+	removed := mesh.RemoveSmallComponents(0.002)
+	if DebugLog != nil {
+		DebugLog("source components %d, removed %d specks", nComp, removed)
+	}
+	src := len(mesh.Tris)
+	Smooth(mesh, 1)
+	prog("Spending polygon budget", 0.45)
+	if len(mesh.Tris) > opt.MaxTriangles {
+		DecStats = [3]int{}
+		Decimate(mesh, opt.MaxTriangles, 0)
+		if DebugLog != nil {
+			_, a := mesh.componentsByArea()
+			DebugLog("decimated %d -> %d (components %d), rejects shared/link/flip %v", src, len(mesh.Tris), len(a), DecStats)
+		}
+		// Small tunnels/handles each need a minimum number of triangles. If the
+		// budget cannot hold them, retry from coarser sources (which close the
+		// smallest ones) so the limit is always honoured.
+		ladder := []struct {
+			n      int
+			detail bool
+		}{{N * 2 / 3, opt.Detail > 0}, {N / 2, opt.Detail > 0}, {N / 3, opt.Detail > 0}, {48, false}, {32, false}, {20, false}}
+		for _, step := range ladder {
+			if len(mesh.Tris) <= opt.MaxTriangles {
+				break
+			}
+			N = step.n
+			cand := MarchingTets(fb.field(N, step.detail))
+			cand.RemoveSmallComponents(0.002)
+			Smooth(cand, 1)
+			Decimate(cand, opt.MaxTriangles, 0)
+			if len(cand.Tris) < len(mesh.Tris) {
+				mesh = cand
+			}
+		}
+		if len(mesh.Tris) > opt.MaxTriangles {
+			return nil, fmt.Errorf("this shape needs at least %d triangles; raise the polygon limit", len(mesh.Tris))
+		}
+	}
+	mesh.ComputeNormals(normalAngle(len(mesh.Tris)))
 	prog("Done", 1)
-	return &Reconstruction{Mesh: mesh, Extents: E, Resolution: N, FineTris: fine}, nil
+	return &Reconstruction{Mesh: mesh, Style: opt.Style, Extents: E, Resolution: N, SourceTris: src}, nil
 }
 
-func (o BuildOptions) normalAngle() float64 {
-	if o.MaxTriangles <= 0 || o.MaxTriangles < 3000 {
+// DebugLog, when set, receives diagnostic messages.
+var DebugLog func(format string, args ...interface{})
+
+var errEmpty = errors.New("the views do not overlap into a solid: check view labels, rotation and mirroring")
+
+// ResolvedStyle is the style actually used (after "auto").
+func (o *BuildOptions) applyStyle(views []*preparedView) {
+	style := strings.ToLower(o.Style)
+	if style == "auto" {
+		style = autoStyle(views)
+		if DebugLog != nil {
+			DebugLog("auto style -> %s", style)
+		}
+	}
+	switch style {
+	case "hard":
+		o.Roundness, o.Organic = 0, false
+	case "rounded":
+		o.Roundness, o.Organic = 0.75, false
+	case "organic":
+		o.Roundness, o.Organic = 1, true
+	}
+	if style != "" && style != "custom" {
+		o.Style = style
+	}
+}
+
+// autoStyle: silhouettes that fill little of their bounding box (limbs,
+// T-poses, creatures) are organic; compact blocky ones are hard-surface.
+func autoStyle(views []*preparedView) string {
+	minFill, sum := 1.0, 0.0
+	for _, v := range views {
+		cnt := 0
+		for _, m := range v.sil.Mask {
+			if m {
+				cnt++
+			}
+		}
+		f := float64(cnt) / math.Max(1, v.pixW()*v.pixH())
+		minFill = math.Min(minFill, f)
+		sum += f
+	}
+	avg := sum / float64(len(views))
+	switch {
+	case minFill < 0.45:
+		return "organic"
+	case avg > 0.72:
+		return "hard"
+	}
+	return "rounded"
+}
+
+func labelRank(l string) int {
+	for i, x := range labelPriority {
+		if x == l {
+			return i
+		}
+	}
+	return 99
+}
+
+func otherAxes(d int) (int, int) {
+	switch d {
+	case 0:
+		return 1, 2
+	case 1:
+		return 0, 2
+	}
+	return 0, 1
+}
+
+func gridCells(E Vec3, N int) int {
+	c := 1
+	for a := 0; a < 3; a++ {
+		c *= int(math.Ceil(E[a]*float64(N))) + 5
+	}
+	return c
+}
+
+func normalAngle(tris int) float64 {
+	if tris < 3000 {
 		return 35
 	}
-	return 60
+	return 50
 }
 
-func buildField(views []*preparedView, inflView *preparedView, inflH []float64 /* negated heights */, missing int, opt BuildOptions, E Vec3, N int) *Grid {
+func negInfl(v *preparedView) []float64 {
+	// sampleField adds positive distance outside the crop; inflation must
+	// decrease there, so we sample the negated map and negate back.
+	if v.inflNeg == nil {
+		v.inflNeg = make([]float64, len(v.infl))
+		for i, x := range v.infl {
+			v.inflNeg[i] = -x
+		}
+	}
+	return v.inflNeg
+}
+
+// field evaluates the signed volume on a grid with longest side N cells.
+func (fb *fieldBuilder) field(N int, detail bool) *Grid {
+	E := fb.E
+	opt := fb.opt
 	h := 1.0 / float64(N)
 	var n [3]int
 	var o Vec3
@@ -351,62 +560,99 @@ func buildField(views []*preparedView, inflView *preparedView, inflH []float64 /
 		g.F[i] = -1e9
 	}
 	coord := func(a, k int) float64 { return o[a] + float64(k)*h }
-	// apply a 2D field defined over axes (ua, va) to the 3D grid via max
-	apply := func(ua, va int, f2 []float32, extra func(int, int, int) float32) {
+	idx := func(i, j, k int) int { return (k*n[1]+j)*n[0] + i }
+
+	// 1) sample each group's consensus fields on the grid plane
+	for _, gr := range fb.groups {
+		gr.sdf = make([]float32, n[gr.a]*n[gr.b])
+		gr.infl = make([]float32, n[gr.a]*n[gr.b])
+		for ka := 0; ka < n[gr.a]; ka++ {
+			for kb := 0; kb < n[gr.b]; kb++ {
+				sd, inf := gr.sample(coord(gr.a, ka), coord(gr.b, kb))
+				gr.sdf[ka*n[gr.b]+kb] = float32(sd)
+				gr.infl[ka*n[gr.b]+kb] = float32(inf)
+			}
+		}
+	}
+	plane := func(gr *group, arr []float32, ijk [3]int) float32 {
+		return arr[ijk[gr.a]*n[gr.b]+ijk[gr.b]]
+	}
+
+	// 2) silhouette hull (consensus per axis)
+	for _, gr := range fb.groups {
 		for k := 0; k < n[2]; k++ {
 			for j := 0; j < n[1]; j++ {
 				for i := 0; i < n[0]; i++ {
-					idx := [3]int{i, j, k}
-					var val float32
-					if extra != nil {
-						val = extra(i, j, k)
-					} else {
-						val = f2[idx[ua]*n[va]+idx[va]]
-					}
-					p := &g.F[(k*n[1]+j)*n[0]+i]
-					if val > *p {
-						*p = val
+					v := plane(gr, gr.sdf, [3]int{i, j, k})
+					p := &g.F[idx(i, j, k)]
+					if v > *p {
+						*p = v
 					}
 				}
 			}
 		}
 	}
-	for _, v := range views {
-		ua, va := v.ax.uAxis, v.ax.vAxis
-		f2 := make([]float32, n[ua]*n[va])
-		for ku := 0; ku < n[ua]; ku++ {
-			for kv := 0; kv < n[va]; kv++ {
-				px, py := v.toPixel(coord(ua, ku), coord(va, kv), E)
-				f2[ku*n[va]+kv] = float32(sampleField(v.sdf, v.sil.W, v.sil.H, px, py) * v.scale)
+
+	// 3) single-direction input: inflate along the unseen axis
+	if fb.missing >= 0 {
+		for _, gr := range fb.groups {
+			if gr.depth != fb.missing {
+				continue
+			}
+			d := gr.depth
+			for k := 0; k < n[2]; k++ {
+				for j := 0; j < n[1]; j++ {
+					for i := 0; i < n[0]; i++ {
+						ijk := [3]int{i, j, k}
+						v := float32(math.Abs(coord(d, ijk[d]))) - plane(gr, gr.infl, ijk)*float32(opt.DepthScale)
+						p := &g.F[idx(i, j, k)]
+						if v > *p {
+							*p = v
+						}
+					}
+				}
 			}
 		}
-		apply(ua, va, f2, nil)
 	}
-	if inflView != nil && inflH != nil {
-		v := inflView
-		ua, va, da := v.ax.uAxis, v.ax.vAxis, v.ax.dAxis
-		zh := make([]float32, n[ua]*n[va])
-		ds := opt.DepthScale
-		if missing < 0 {
-			ds = 1
-		}
-		for ku := 0; ku < n[ua]; ku++ {
-			for kv := 0; kv < n[va]; kv++ {
-				px, py := v.toPixel(coord(ua, ku), coord(va, kv), E)
-				zh[ku*n[va]+kv] = float32(-sampleField(inflH, v.sil.W, v.sil.H, px, py) * v.scale * ds)
+
+	// 4) rounded cross-sections from every pair of view directions
+	gamma := float32(opt.Roundness)
+	if gamma > 0 || opt.Organic {
+		for x := 0; x < len(fb.groups); x++ {
+			for y := x + 1; y < len(fb.groups); y++ {
+				fb.applyPair(g, fb.groups[x], fb.groups[y], n, coord, gamma)
 			}
 		}
-		apply(ua, va, nil, func(i, j, k int) float32 {
-			idx := [3]int{i, j, k}
-			return float32(math.Abs(coord(da, idx[da]))) - zh[idx[ua]*n[va]+idx[va]]
-		})
+		// organic with a single pair-less primary (e.g. front + top only) is
+		// covered by applyPair; nothing else to do
 	}
-	// force the padding shell to be outside so the surface is closed
+
+	// 5) carve detail: calibrated depth maps where available, otherwise
+	// (fine detail only) concavities inferred from shading
+	if detail {
+		for _, v := range fb.views {
+			if opt.Detail <= 0 {
+				break
+			}
+			if v.depth != nil {
+				// low-confidence depth simply contributes nothing
+				fb.carveDepth(g, v, n, coord, idx)
+			} else if opt.ShadingDetail && N >= 128 {
+				fb.carveDetail(g, v, n, coord, idx)
+			}
+		}
+	}
+
+	// remove slice-to-slice terracing of the section/inflation terms
+	if fb.opt.Roundness > 0 || fb.opt.Organic || fb.missing >= 0 {
+		g.Blur(1)
+	}
+	// closed boundary
 	for k := 0; k < n[2]; k++ {
 		for j := 0; j < n[1]; j++ {
 			for i := 0; i < n[0]; i++ {
 				if i == 0 || j == 0 || k == 0 || i == n[0]-1 || j == n[1]-1 || k == n[2]-1 {
-					p := &g.F[(k*n[1]+j)*n[0]+i]
+					p := &g.F[idx(i, j, k)]
 					if *p < float32(h) {
 						*p = float32(h)
 					}
@@ -417,10 +663,136 @@ func buildField(views []*preparedView, inflView *preparedView, inflH []float64 /
 	return g
 }
 
-func negate(f []float64) []float64 {
-	out := make([]float64, len(f))
-	for i, v := range f {
-		out[i] = -v
+// runInfo describes, for every (slice, position) of a group's plane, the
+// contiguous inside-run along runAxis that contains the position.
+type runInfo struct {
+	c, r, prof, abs []float32
+	ok              []bool
+}
+
+func (fb *fieldBuilder) runs(gr *group, sliceAxis, runAxis int, n [3]int, coord func(int, int) float64) runInfo {
+	ns, nr := n[sliceAxis], n[runAxis]
+	ri := runInfo{c: make([]float32, ns*nr), r: make([]float32, ns*nr), prof: make([]float32, ns*nr), abs: make([]float32, ns*nr), ok: make([]bool, ns*nr)}
+	at := func(arr []float32, s, r int) float32 {
+		var ijk [3]int
+		ijk[sliceAxis], ijk[runAxis] = s, r
+		return arr[ijk[gr.a]*n[gr.b]+ijk[gr.b]]
 	}
-	return out
+	h := coord(runAxis, 1) - coord(runAxis, 0)
+	for s := 0; s < ns; s++ {
+		k := 0
+		for k < nr {
+			if at(gr.sdf, s, k) >= 0 {
+				k++
+				continue
+			}
+			k0 := k
+			for k < nr && at(gr.sdf, s, k) < 0 {
+				k++
+			}
+			k1 := k - 1
+			// sub-voxel run ends
+			lo := coord(runAxis, k0)
+			if k0 > 0 {
+				f0, f1 := float64(at(gr.sdf, s, k0-1)), float64(at(gr.sdf, s, k0))
+				lo = coord(runAxis, k0-1) + h*f0/(f0-f1)
+			}
+			hi := coord(runAxis, k1)
+			if k1 < nr-1 {
+				f0, f1 := float64(at(gr.sdf, s, k1)), float64(at(gr.sdf, s, k1+1))
+				hi = coord(runAxis, k1) + h*f0/(f0-f1)
+			}
+			var mx float32
+			for q := k0; q <= k1; q++ {
+				if v := at(gr.infl, s, q); v > mx {
+					mx = v
+				}
+			}
+			for q := k0; q <= k1; q++ {
+				i := s*nr + q
+				ri.c[i] = float32((lo + hi) / 2)
+				ri.r[i] = float32((hi - lo) / 2)
+				iv := at(gr.infl, s, q)
+				if mx > 0 {
+					ri.prof[i] = clamp32(iv/mx, 0, 1)
+				}
+				ri.abs[i] = iv
+				ri.ok[i] = true
+			}
+		}
+	}
+	return ri
+}
+
+func clamp32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func pow32(x, g float32) float32 {
+	if g == 1 {
+		return x
+	}
+	if x <= 0 {
+		if g == 0 {
+			return 1
+		}
+		return 0
+	}
+	return float32(math.Pow(float64(x), float64(g)))
+}
+
+// applyPair rounds the cross-sections in the planes shared by two view
+// directions. A (depth dA) sees axes {s, dB}; B (depth dB) sees {s, dA}.
+func (fb *fieldBuilder) applyPair(g *Grid, A, B *group, n [3]int, coord func(int, int) float64, gamma float32) {
+	s := 3 - A.depth - B.depth
+	riA := fb.runs(A, s, B.depth, n, coord) // runs of A along dB
+	riB := fb.runs(B, s, A.depth, n, coord) // runs of B along dA
+	nA, nB := n[B.depth], n[A.depth]
+	organicA := fb.opt.Organic && A == fb.primary
+	organicB := fb.opt.Organic && B == fb.primary
+	for k := 0; k < n[2]; k++ {
+		for j := 0; j < n[1]; j++ {
+			for i := 0; i < n[0]; i++ {
+				ijk := [3]int{i, j, k}
+				si := ijk[s]
+				ia := si*nA + ijk[B.depth]
+				ib := si*nB + ijk[A.depth]
+				if !riA.ok[ia] || !riB.ok[ib] {
+					continue
+				}
+				pa := float32(coord(B.depth, ijk[B.depth])) // position along A's run axis
+				pb := float32(coord(A.depth, ijk[A.depth])) // position along B's run axis
+				// allowed deviation along dA (B's run axis) shrinks where A is thin
+				hb := riB.r[ib] * pow32(riA.prof[ia], gamma)
+				if organicA && riA.abs[ia] < hb {
+					hb = riA.abs[ia]
+				}
+				ha := riA.r[ia] * pow32(riB.prof[ib], gamma)
+				if organicB && riB.abs[ib] < ha {
+					ha = riB.abs[ib]
+				}
+				v := abs32(pb-riB.c[ib]) - hb
+				if w := abs32(pa-riA.c[ia]) - ha; w > v {
+					v = w
+				}
+				p := &g.F[(k*n[1]+j)*n[0]+i]
+				if v > *p {
+					*p = v
+				}
+			}
+		}
+	}
+}
+
+func abs32(x float32) float32 {
+	if x < 0 {
+		return -x
+	}
+	return x
 }

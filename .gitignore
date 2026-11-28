@@ -1,3 +1,4 @@
 # local sample images used for manual testing
 testdata/
 *.log
+*.test

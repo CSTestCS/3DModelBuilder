@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Binary FBX 7.4 writer (the format read by Blender, Maya, 3ds Max, Unity,
+// Binary FBX 7.4 writer (geometry + normals + a neutral material) (the format read by Blender, Maya, 3ds Max, Unity,
 // Unreal and the Autodesk FBX SDK).
 
 type fbxNode struct {
@@ -137,8 +137,6 @@ func p70(name, typ, typ2, flags string, vals ...interface{}) *fbxNode {
 type ExportOptions struct {
 	Name         string
 	SizeMeters   float64 // length of the longest side in metres
-	TextureFile  string  // relative filename of the texture PNG ("" = none)
-	TexturePNG   []byte  // embedded texture content (optional)
 	CenterOnBase bool    // place the model so it stands on the ground plane
 }
 
@@ -171,8 +169,6 @@ func ExportFBX(m *Mesh, opt ExportOptions) []byte {
 		idGeom  int64 = 1000001
 		idModel int64 = 1000002
 		idMat   int64 = 1000003
-		idTex   int64 = 1000004
-		idVideo int64 = 1000005
 	)
 	name := opt.Name
 	geom := node("Geometry", idGeom, name+"\x00\x01Geometry", "Mesh").add(
@@ -195,24 +191,6 @@ func ExportFBX(m *Mesh, opt ExportOptions) []byte {
 			node("Normals", nrm),
 		))
 		layer.add(node("LayerElement").add(node("Type", "LayerElementNormal"), node("TypedIndex", int32(0))))
-	}
-	hasUV := len(m.UV) == len(m.Tris)*3
-	if hasUV {
-		uv := make([]float64, 0, len(m.UV)*2)
-		idx := make([]int32, len(m.UV))
-		for i, t := range m.UV {
-			uv = append(uv, t[0], t[1])
-			idx[i] = int32(i)
-		}
-		geom.add(node("LayerElementUV", int32(0)).add(
-			node("Version", int32(101)),
-			node("Name", "UVMap"),
-			node("MappingInformationType", "ByPolygonVertex"),
-			node("ReferenceInformationType", "IndexToDirect"),
-			node("UV", uv),
-			node("UVIndex", idx),
-		))
-		layer.add(node("LayerElement").add(node("Type", "LayerElementUV"), node("TypedIndex", int32(0))))
 	}
 	geom.add(node("LayerElementMaterial", int32(0)).add(
 		node("Version", int32(101)),
@@ -241,7 +219,7 @@ func ExportFBX(m *Mesh, opt ExportOptions) []byte {
 		node("ShadingModel", "phong"),
 		node("MultiLayer", int32(0)),
 		node("Properties70").add(
-			p70("DiffuseColor", "Color", "", "A", 0.8, 0.8, 0.8),
+			p70("DiffuseColor", "Color", "", "A", 0.62, 0.64, 0.68),
 			p70("DiffuseFactor", "Number", "", "A", 1.0),
 			p70("SpecularColor", "Color", "", "A", 0.2, 0.2, 0.2),
 			p70("SpecularFactor", "Number", "", "A", 0.2),
@@ -256,41 +234,6 @@ func ExportFBX(m *Mesh, opt ExportOptions) []byte {
 		node("C", "OO", idGeom, idModel),
 		node("C", "OO", idMat, idModel),
 	)
-	texCount := 0
-	if hasUV && opt.TextureFile != "" {
-		texCount = 1
-		video := node("Video", idVideo, name+"_Texture\x00\x01Video", "Clip").add(
-			node("Type", "Clip"),
-			node("Properties70").add(p70("Path", "KString", "XRefUrl", "", opt.TextureFile)),
-			node("UseMipMap", int32(0)),
-			node("Filename", opt.TextureFile),
-			node("RelativeFilename", opt.TextureFile),
-		)
-		if len(opt.TexturePNG) > 0 {
-			video.add(node("Content", fbxRaw(opt.TexturePNG)))
-		}
-		tex := node("Texture", idTex, name+"_Texture\x00\x01Texture", "").add(
-			node("Type", "TextureVideoClip"),
-			node("Version", int32(202)),
-			node("TextureName", name+"_Texture\x00\x01Texture"),
-			node("Properties70").add(
-				p70("UseMaterial", "bool", "", "", int32(1)),
-			),
-			node("Media", name+"_Texture\x00\x01Video"),
-			node("FileName", opt.TextureFile),
-			node("RelativeFilename", opt.TextureFile),
-			node("ModelUVTranslation", 0.0, 0.0),
-			node("ModelUVScaling", 1.0, 1.0),
-			node("Texture_Alpha_Source", "None"),
-			node("Cropping", int32(0), int32(0), int32(0), int32(0)),
-		)
-		objects.add(video, tex)
-		conns.add(
-			node("C", "OP", idTex, idMat, "DiffuseColor"),
-			node("C", "OO", idVideo, idTex),
-		)
-	}
-
 	now := time.Now()
 	header := node("FBXHeaderExtension").add(
 		node("FBXHeaderVersion", int32(1003)),
@@ -324,18 +267,12 @@ func ExportFBX(m *Mesh, opt ExportOptions) []byte {
 	)
 	defs := node("Definitions").add(
 		node("Version", int32(100)),
-		node("Count", int32(5+2*texCount)),
+		node("Count", int32(5)),
 		node("ObjectType", "GlobalSettings").add(node("Count", int32(1))),
 		node("ObjectType", "Model").add(node("Count", int32(1))),
 		node("ObjectType", "Geometry").add(node("Count", int32(1))),
 		node("ObjectType", "Material").add(node("Count", int32(1))),
 	)
-	if texCount > 0 {
-		defs.add(
-			node("ObjectType", "Texture").add(node("Count", int32(1))),
-			node("ObjectType", "Video").add(node("Count", int32(1))),
-		)
-	}
 	docs := node("Documents").add(
 		node("Count", int32(1)),
 		node("Document", int64(1000000), "Scene", "Scene").add(

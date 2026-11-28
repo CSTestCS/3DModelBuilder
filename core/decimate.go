@@ -1,7 +1,6 @@
 package core
 
 import (
-	"container/heap"
 	"math"
 )
 
@@ -48,6 +47,9 @@ func (q *quadric) optimal() (Vec3, bool) {
 	return Vec3{x, y, z}, true
 }
 
+// DecStats counts rejected collapses (shared, link, flip) for diagnostics.
+var DecStats [3]int
+
 type collapse struct {
 	u, v   int32
 	vu, vv uint32 // vertex versions when computed
@@ -57,15 +59,66 @@ type collapse struct {
 
 type cheap []collapse
 
-func (h cheap) Len() int            { return len(h) }
-func (h cheap) Less(i, j int) bool  { return h[i].err < h[j].err }
-func (h cheap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
-func (h *cheap) Push(x interface{}) { *h = append(*h, x.(collapse)) }
-func (h *cheap) Pop() interface{} {
-	o := *h
-	x := o[len(o)-1]
-	*h = o[:len(o)-1]
-	return x
+func (h *cheap) push(c collapse) {
+	*h = append(*h, c)
+	a := *h
+	i := len(a) - 1
+	for i > 0 {
+		p := (i - 1) / 2
+		if a[p].err <= a[i].err {
+			break
+		}
+		a[p], a[i] = a[i], a[p]
+		i = p
+	}
+}
+
+func (h *cheap) pop() collapse {
+	a := *h
+	top := a[0]
+	n := len(a) - 1
+	a[0] = a[n]
+	a = a[:n]
+	i := 0
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		m := l
+		if r := l + 1; r < n && a[r].err < a[l].err {
+			m = r
+		}
+		if a[i].err <= a[m].err {
+			break
+		}
+		a[i], a[m] = a[m], a[i]
+		i = m
+	}
+	*h = a
+	return top
+}
+
+func (h *cheap) init() {
+	a := *h
+	for i := len(a)/2 - 1; i >= 0; i-- {
+		j := i
+		for {
+			l := 2*j + 1
+			if l >= len(a) {
+				break
+			}
+			m := l
+			if r := l + 1; r < len(a) && a[r].err < a[l].err {
+				m = r
+			}
+			if a[j].err <= a[m].err {
+				break
+			}
+			a[j], a[m] = a[m], a[j]
+			j = m
+		}
+	}
 }
 
 // Decimate reduces the mesh with quadric edge collapses until the triangle
@@ -161,7 +214,7 @@ func Decimate(m *Mesh, target int, maxErr float64) {
 	for key := range edgeCount {
 		*h = append(*h, compute(key[0], key[1]))
 	}
-	heap.Init(h)
+	h.init()
 
 	alive := 0
 	for _, d := range deleted {
@@ -171,189 +224,217 @@ func Decimate(m *Mesh, target int, maxErr float64) {
 	}
 	// area used to convert maxErr (distance) into quadric error units: the
 	// quadric error is area-weighted squared distance; normalise per vertex area.
+	stamp := make([]uint32, nv)
+	var curStamp uint32
 	neighbors := func(v int32, buf []int32) []int32 {
 		buf = buf[:0]
+		curStamp++
 		for _, t := range vtris[v] {
 			if deleted[t] {
 				continue
 			}
 			for c := 0; c < 3; c++ {
 				w := tris[t][c]
-				if w == v {
+				if w == v || stamp[w] == curStamp {
 					continue
 				}
-				dup := false
-				for _, x := range buf {
-					if x == w {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					buf = append(buf, w)
-				}
+				stamp[w] = curStamp
+				buf = append(buf, w)
 			}
 		}
 		return buf
 	}
 	var nbU, nbV, nb []int32
-	for h.Len() > 0 {
-		if target > 0 && alive <= target && maxErr <= 0 {
-			break
-		}
-		if target > 0 && alive <= target && maxErr > 0 {
-			// both criteria: stop when target reached
-			break
-		}
-		c := heap.Pop(h).(collapse)
-		u, v := c.u, c.v
-		if removedV[u] || removedV[v] || c.vu != ver[u] || c.vv != ver[v] {
-			continue
-		}
-		if maxErr > 0 && target <= 0 {
-			// normalised error check
-			q := Q[u]
-			q.add(Q[v])
-			wsum := q[0] + q[4] + q[7] // total plane weight
-			if wsum > 0 && c.err/wsum > maxErr*maxErr {
-				// smallest remaining error already above tolerance
+	flipCos, sliverMin := 0.2, 0.02
+	for pass := 0; ; pass++ {
+		for len(*h) > 0 {
+			if target > 0 && alive <= target && maxErr <= 0 {
 				break
 			}
-		}
-		if alive <= 4 {
-			break
-		}
-		// shared triangles & link condition
-		nbU = neighbors(u, nbU)
-		nbV = neighbors(v, nbV)
-		shared := 0
-		var opp [4]int32
-		nOpp := 0
-		for _, t := range vtris[u] {
-			if deleted[t] {
+			if target > 0 && alive <= target && maxErr > 0 {
+				// both criteria: stop when target reached
+				break
+			}
+			c := h.pop()
+			u, v := c.u, c.v
+			if removedV[u] || removedV[v] || c.vu != ver[u] || c.vv != ver[v] {
 				continue
 			}
-			tt := tris[t]
-			if tt[0] == v || tt[1] == v || tt[2] == v {
-				shared++
-				for k := 0; k < 3; k++ {
-					if tt[k] != u && tt[k] != v && nOpp < 4 {
-						opp[nOpp] = tt[k]
-						nOpp++
-					}
+			if maxErr > 0 && target <= 0 {
+				// normalised error check
+				q := Q[u]
+				q.add(Q[v])
+				wsum := q[0] + q[4] + q[7] // total plane weight
+				if wsum > 0 && c.err/wsum > maxErr*maxErr {
+					// smallest remaining error already above tolerance
+					break
 				}
 			}
-		}
-		if shared == 0 || shared > 2 {
-			continue
-		}
-		common := 0
-		for _, a := range nbU {
-			for _, b := range nbV {
-				if a == b {
-					common++
-				}
+			if alive <= 4 {
+				break
 			}
-		}
-		if common != nOpp {
-			continue
-		}
-		// flip / degeneracy check
-		bad := false
-		check := func(x, y int32) {
-			for _, t := range vtris[x] {
-				if deleted[t] || bad {
-					continue
-				}
-				tt := tris[t]
-				if tt[0] == y || tt[1] == y || tt[2] == y {
-					continue
-				}
-				before := m.faceN(pos, tt)
-				var after [3]Vec3
-				for k := 0; k < 3; k++ {
-					if tt[k] == x {
-						after[k] = c.pos
-					} else {
-						after[k] = pos[tt[k]]
-					}
-				}
-				an := after[1].Sub(after[0]).Cross(after[2].Sub(after[0]))
-				bl, al := before.Len(), an.Len()
-				if al < 1e-14 {
-					bad = true
-					return
-				}
-				if bl > 0 && before.Dot(an)/(bl*al) < 0.2 {
-					bad = true
-					return
-				}
-				// reject slivers
-				e0 := after[1].Sub(after[0]).Len()
-				e1 := after[2].Sub(after[1]).Len()
-				e2 := after[0].Sub(after[2]).Len()
-				mx := math.Max(e0, math.Max(e1, e2))
-				if al/(mx*mx) < 0.02 {
-					bad = true
-					return
-				}
-			}
-		}
-		check(u, v)
-		check(v, u)
-		if bad {
-			continue
-		}
-		// perform collapse u -> v
-		pos[v] = c.pos
-		Q[v].add(Q[u])
-		removedV[u] = true
-		for _, t := range vtris[u] {
-			if deleted[t] {
-				continue
-			}
-			tt := &tris[t]
-			if tt[0] == v || tt[1] == v || tt[2] == v {
-				deleted[t] = true
-				alive--
-				continue
-			}
-			for k := 0; k < 3; k++ {
-				if tt[k] == u {
-					tt[k] = v
-				}
-			}
-			vtris[v] = append(vtris[v], t)
-		}
-		vtris[u] = nil
-		// compact v's list
-		lst := vtris[v][:0]
-		for _, t := range vtris[v] {
-			if !deleted[t] {
-				lst = append(lst, t)
-			}
-		}
-		vtris[v] = lst
-		ver[v]++
-		nb = neighbors(v, nb)
-		for _, w := range nb {
-			ver[w]++
-		}
-		for _, w := range nb {
-			// re-push all edges around neighbours whose version changed
-			heap.Push(h, compute(v, w))
-			for _, t := range vtris[w] {
+			// shared triangles & link condition
+			nbU = neighbors(u, nbU)
+			nbV = neighbors(v, nbV)
+			shared := 0
+			var opp [4]int32
+			nOpp := 0
+			for _, t := range vtris[u] {
 				if deleted[t] {
 					continue
 				}
-				for k := 0; k < 3; k++ {
-					x := tris[t][k]
-					if x != w && x != v {
-						heap.Push(h, compute(w, x))
+				tt := tris[t]
+				if tt[0] == v || tt[1] == v || tt[2] == v {
+					shared++
+					for k := 0; k < 3; k++ {
+						if tt[k] != u && tt[k] != v && nOpp < 4 {
+							opp[nOpp] = tt[k]
+							nOpp++
+						}
 					}
 				}
 			}
+			if shared == 0 || shared > 2 {
+				DecStats[0]++
+				continue
+			}
+			common := 0
+			curStamp++
+			for _, a := range nbU {
+				stamp[a] = curStamp
+			}
+			for _, b := range nbV {
+				if stamp[b] == curStamp {
+					common++
+				}
+			}
+			if common != nOpp {
+				DecStats[1]++
+				continue
+			}
+			// flip / degeneracy check
+			bad := false
+			var localN Vec3
+			check := func(x, y int32) {
+				localN = Vec3{}
+				for _, t := range vtris[x] {
+					if !deleted[t] {
+						localN = localN.Add(m.faceN(pos, tris[t]))
+					}
+				}
+				for _, t := range vtris[x] {
+					if deleted[t] || bad {
+						continue
+					}
+					tt := tris[t]
+					if tt[0] == y || tt[1] == y || tt[2] == y {
+						continue
+					}
+					before := m.faceN(pos, tt)
+					var after [3]Vec3
+					for k := 0; k < 3; k++ {
+						if tt[k] == x {
+							after[k] = c.pos
+						} else {
+							after[k] = pos[tt[k]]
+						}
+					}
+					an := after[1].Sub(after[0]).Cross(after[2].Sub(after[0]))
+					bl, al := before.Len(), an.Len()
+					if al < 1e-14 {
+						bad = true
+						return
+					}
+					// compare with the old face if it is well shaped, otherwise
+					// with the local surface normal (degenerate faces have
+					// meaningless normals)
+					be0 := pos[tt[1]].Sub(pos[tt[0]]).Len()
+					be1 := pos[tt[2]].Sub(pos[tt[1]]).Len()
+					be2 := pos[tt[0]].Sub(pos[tt[2]]).Len()
+					bmx := math.Max(be0, math.Max(be1, be2))
+					if bl > 0.05*bmx*bmx {
+						if before.Dot(an)/(bl*al) < flipCos {
+							bad = true
+							return
+						}
+					} else if ln := localN.Len(); ln > 0 && localN.Dot(an)/(ln*al) < flipCos {
+						bad = true
+						return
+					}
+					// reject slivers
+					e0 := after[1].Sub(after[0]).Len()
+					e1 := after[2].Sub(after[1]).Len()
+					e2 := after[0].Sub(after[2]).Len()
+					mx := math.Max(e0, math.Max(e1, e2))
+					if al/(mx*mx) < sliverMin {
+						bad = true
+						return
+					}
+				}
+			}
+			check(u, v)
+			check(v, u)
+			if bad {
+				DecStats[2]++
+				continue
+			}
+			// perform collapse u -> v
+			pos[v] = c.pos
+			Q[v].add(Q[u])
+			removedV[u] = true
+			for _, t := range vtris[u] {
+				if deleted[t] {
+					continue
+				}
+				tt := &tris[t]
+				if tt[0] == v || tt[1] == v || tt[2] == v {
+					deleted[t] = true
+					alive--
+					continue
+				}
+				for k := 0; k < 3; k++ {
+					if tt[k] == u {
+						tt[k] = v
+					}
+				}
+				vtris[v] = append(vtris[v], t)
+			}
+			vtris[u] = nil
+			// compact v's list
+			lst := vtris[v][:0]
+			for _, t := range vtris[v] {
+				if !deleted[t] {
+					lst = append(lst, t)
+				}
+			}
+			vtris[v] = lst
+			// only edges incident to v changed cost (v moved, its quadric grew)
+			ver[v]++
+			nb = neighbors(v, nb)
+			for _, w := range nb {
+				h.push(compute(v, w))
+			}
 		}
+		if target <= 0 || alive <= target || pass >= 3 {
+			break
+		}
+		// stuck above budget: relax the quality thresholds and retry
+		flipCos, sliverMin = []float64{0.0, 0.0, 0.0}[pass], []float64{0.005, 0.001, 0}[pass]
+		*h = (*h)[:0]
+		seen := map[[2]int32]bool{}
+		for i, t := range tris {
+			if deleted[i] {
+				continue
+			}
+			for k := 0; k < 3; k++ {
+				a, b := mini32(t[k], t[(k+1)%3]), maxi32(t[k], t[(k+1)%3])
+				if !seen[[2]int32{a, b}] {
+					seen[[2]int32{a, b}] = true
+					*h = append(*h, compute(a, b))
+				}
+			}
+		}
+		h.init()
 	}
 	var out [][3]int32
 	for i, t := range tris {
